@@ -101,7 +101,11 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 			ElementType: types.StringType,
 		},
 		"environment": schema.StringAttribute{
-			MarkdownDescription: "Environment the next push deploys into, created if it does not exist.\n\n" +
+			MarkdownDescription: "Environment the next push deploys into. A push to `production`, which every " +
+				"model has, or with this unset, always has an environment to land in. So does a push to an " +
+				"environment configured in `environments`: the push creates it when the model does not have " +
+				"it yet, which is what lets one apply create a model and push straight into a new " +
+				"environment. Any other environment must already exist on the model, or the push fails.\n\n" +
 				"Changing this does not push, and does not move the deployment already running. It applies to " +
 				"the next push, the same way `--environment` applies to `baseten model push`. To move what is " +
 				"deployed now, promote it outside Terraform.",
@@ -139,7 +143,7 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 		},
 		"preserve_env_instance_type": schema.BoolAttribute{
 			MarkdownDescription: "Whether a push into `environment` keeps that environment's current instance " +
-				"type instead of the one in the configuration. Defaults to true at Baseten.\n\n" +
+				"type instead of the one in the configuration. Defaults to false.\n\n" +
 				"Changing this does not push. It applies to the next push.",
 			Optional: true,
 		},
@@ -277,9 +281,7 @@ func modelPushResolveSource(ctx context.Context, push modelPushModel, modelName 
 
 	source.options.DeploymentName = push.DeploymentName.ValueString()
 	source.options.EnvironmentName = push.Environment.ValueString()
-	if modelIsSet(push.PreserveEnvInstanceType) {
-		source.options.OverrideEnvInstanceType = !push.PreserveEnvInstanceType.ValueBool()
-	}
+	source.options.PreserveEnvInstanceType = push.PreserveEnvInstanceType.ValueBool()
 	if modelIsSet(push.DeployTimeoutMinutes) {
 		source.options.DeployTimeoutMinutes = int(push.DeployTimeoutMinutes.ValueInt64())
 	}

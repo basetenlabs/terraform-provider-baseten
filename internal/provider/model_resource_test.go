@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -839,6 +840,67 @@ func TestModelResourceCreatePushesNewModel(t *testing.T) {
 	}
 }
 
+// A push may create its environment only when that environment is configured,
+// so one apply can create a model straight into a new environment without a push
+// to a mistyped name quietly creating one.
+func TestModelResourceCreatePushCreatesOnlyConfiguredEnvironment(t *testing.T) {
+	for _, configured := range []bool{true, false} {
+		t.Run(fmt.Sprintf("configured=%v", configured), func(t *testing.T) {
+			dir := testModelDir(t, map[string]string{"config.yaml": "model_name: whisper\n"})
+			staging := testAPIEnvironment(t, "staging", 0)
+
+			r, fake, modelSchema := testModelResource(t, map[string]any{
+				"GET /v1/models":                managementapi.Models{},
+				"POST /v1/prepare_model_upload": managementapi.PrepareModelUploadResponse{},
+				"POST /v1/models": managementapi.CreatedModelDeployment{
+					Model: managementapi.Model{
+						Id: "model-1", Name: "whisper", TeamName: "Default Team", CreatedAt: testTimestamp(t),
+					},
+					Deployment: managementapi.Deployment{
+						Id: "deployment-1", ModelId: "model-1", CreatedAt: testTimestamp(t),
+						Status: managementapi.DeploymentStatus_BUILDING,
+					},
+				},
+				"GET /v1/models/model-1/environments": managementapi.Environments{
+					Environments: []managementapi.Environment{staging},
+				},
+				"GET /v1/models/model-1/environments/staging": staging,
+			})
+
+			environments := types.MapNull(modelEnvironmentObjectType())
+			if configured {
+				environments = testModelPlanEnvironments(t, map[string]modelEnvironmentModel{"staging": {}})
+			}
+			plan := tfsdk.Plan{Schema: modelSchema, Raw: testModelPlanValue(t, modelSchema, modelResourceModel{
+				Name:                          types.StringValue("whisper"),
+				DeletionProtection:            types.BoolValue(true),
+				EnvironmentDeletionProtection: types.BoolValue(true),
+				Environments:                  environments,
+				Push: testModelPushObject(t, modelPushModel{
+					ConfigDir:   types.StringValue(dir),
+					SourceHash:  types.StringValue("hash-local"),
+					Environment: types.StringValue("staging"),
+				}),
+			})}
+
+			resp := &fwresource.CreateResponse{State: tfsdk.State{Schema: modelSchema}}
+			r.Create(t.Context(), fwresource.CreateRequest{Plan: plan}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("got diagnostics %v, want none", resp.Diagnostics)
+			}
+
+			creates := fake.requestsTo("POST", "/v1/models")
+			if len(creates) != 1 {
+				t.Fatalf("got %d model creates, want 1", len(creates))
+			}
+			want := fmt.Sprintf(`"create_environment_if_missing":%v`, configured)
+			if !strings.Contains(creates[0].Body, want) {
+				t.Errorf("got model create body %q, want it to carry %s", creates[0].Body, want)
+			}
+		})
+	}
+}
+
 // TestModelResourceUpdateAddingPushAdoptsSource covers adopted becoming managed.
 // There is no baseline to compare against, so the local hash becomes the
 // baseline and nothing is pushed: what is deployed keeps serving, and the first
@@ -1347,7 +1409,7 @@ func testAPIEnvironment(t *testing.T, name string, minReplica int) managementapi
 			MaxReplica:        4,
 			ConcurrencyTarget: 1,
 		},
-		PromotionSettings: managementapi.PromotionSettings{},
+		PromotionSettings: managementapi.ModelPromotionSettings{},
 		InstanceType:      managementapi.InstanceType{Id: "1x2", Name: "1x2"},
 	}
 }

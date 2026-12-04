@@ -118,6 +118,12 @@ environments = {
   settings that apply asked for. The apply that creates the model is inverted,
   since the model has to exist first, so a new model's first deployment always
   rolls out on Baseten's defaults.
+- A push into an environment named here creates it if the model does not have
+  it yet, which is how the apply that creates a model can push straight into
+  `staging`. Every model has production, so a push with `push.environment`
+  unset or set to `production` works with or without a `production` entry,
+  which is there only to manage its settings. Any other environment has to be
+  named here or already exist, or the push fails.
 
 ## Waiting and timeouts
 
