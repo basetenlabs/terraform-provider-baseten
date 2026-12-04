@@ -1104,6 +1104,59 @@ func TestModelResourceModifyPlanConfiguredSourceHash(t *testing.T) {
 	}
 }
 
+// The plan-time dry run comes before Update creates a newly configured
+// environment, so it has to allow the push to create it, as the apply would.
+func TestModelResourceModifyPlanDryRunCreatesConfiguredEnvironment(t *testing.T) {
+	dir := testModelDir(t, map[string]string{"config.yaml": "model_name: whisper\n"})
+
+	r, fake, modelSchema := testModelResource(t, map[string]any{
+		"POST /v1/prepare_model_upload": managementapi.PrepareModelUploadResponse{},
+	})
+
+	configured := modelResourceModel{
+		Name:                          types.StringValue("whisper"),
+		DeletionProtection:            types.BoolValue(true),
+		EnvironmentDeletionProtection: types.BoolValue(true),
+		Environments:                  testModelEnvironments(t, map[string]modelEnvironmentModel{"staging": {}}),
+		Push: testModelPushObject(t, modelPushModel{
+			ConfigDir:   types.StringValue(dir),
+			Environment: types.StringValue("staging"),
+		}),
+	}
+	configuredValue := testModelValue(t, modelSchema, configured)
+
+	state := tfsdk.State{Schema: modelSchema, Raw: testModelValue(t, modelSchema, modelResourceModel{
+		ID:                            types.StringValue("model-1"),
+		Name:                          types.StringValue("whisper"),
+		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
+		DeletionProtection:            types.BoolValue(true),
+		EnvironmentDeletionProtection: types.BoolValue(true),
+		DeploymentID:                  types.StringValue("deployment-1"),
+		Push: testModelPushObject(t, modelPushModel{
+			ConfigDir:  types.StringValue(dir),
+			SourceHash: types.StringValue("hash-before-the-edit"),
+		}),
+	})}
+
+	resp := &fwresource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: modelSchema, Raw: configuredValue}}
+	r.ModifyPlan(t.Context(), fwresource.ModifyPlanRequest{
+		Config: tfsdk.Config{Schema: modelSchema, Raw: configuredValue},
+		Plan:   tfsdk.Plan{Schema: modelSchema, Raw: configuredValue},
+		State:  state,
+	}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("got diagnostics %v, want none", resp.Diagnostics)
+	}
+	dryRuns := fake.requestsTo("POST", "/v1/prepare_model_upload")
+	if len(dryRuns) != 1 || !strings.Contains(dryRuns[0].Body, `"dry_run":true`) {
+		t.Fatalf("got requests %v, want one dry run", dryRuns)
+	}
+	if want := `"create_environment_if_missing":true`; !strings.Contains(dryRuns[0].Body, want) {
+		t.Errorf("got dry-run body %q, want it to carry %s", dryRuns[0].Body, want)
+	}
+}
+
 // TestModelResourceDeleteManaged covers destroy in managed mode, where the model
 // is Terraform's to delete and deletion_protection is the only thing standing in
 // front of every deployment under it.

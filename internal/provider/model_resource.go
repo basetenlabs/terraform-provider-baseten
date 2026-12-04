@@ -447,6 +447,7 @@ func (r *modelResource) modifyPushPlan(ctx context.Context, req resource.ModifyP
 		// on every plan would put a network call in front of every refresh to
 		// validate a configuration that is not going anywhere.
 		if source != nil {
+			source.options.CreateEnvironmentIfMissing = modelPushCreatesEnvironment(configPush, config.Environments)
 			resp.Diagnostics.Append(source.Validate(ctx, r.client, state.ID.ValueString(), state.TeamID.ValueString())...)
 		}
 
@@ -845,12 +846,7 @@ func (r *modelResource) pushModel(
 	}
 	defer source.Close()
 
-	// Configuring an environment already asks for it to exist, so a push into one
-	// may create it. That matters on create, where the push has to come first
-	// because it is what creates the model. Update reconciles environments before
-	// pushing, so there the environment usually exists already.
-	_, configured := environments.Elements()[push.Environment.ValueString()]
-	source.options.CreateEnvironmentIfMissing = configured
+	source.options.CreateEnvironmentIfMissing = modelPushCreatesEnvironment(push, environments)
 
 	result, pushDiags := source.Push(ctx, r.client, modelID, teamID, push.Wait.ValueBool())
 	diags.Append(pushDiags...)
