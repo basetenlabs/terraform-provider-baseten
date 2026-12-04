@@ -447,6 +447,7 @@ func (r *modelResource) modifyPushPlan(ctx context.Context, req resource.ModifyP
 		// on every plan would put a network call in front of every refresh to
 		// validate a configuration that is not going anywhere.
 		if source != nil {
+			source.options.CreateEnvironmentIfMissing = modelPushCreatesEnvironment(configPush, config.Environments)
 			resp.Diagnostics.Append(source.Validate(ctx, r.client, state.ID.ValueString(), state.TeamID.ValueString())...)
 		}
 
@@ -523,9 +524,9 @@ func (r *modelResource) Create(ctx context.Context, req resource.CreateRequest, 
 		return
 	case !found:
 		// The only way to create a model is to push one. The push also creates
-		// its target environment at Baseten's defaults, so environment settings
-		// have to be applied after it rather than before.
-		result, pushDiags := r.pushModel(ctx, push, "", teamID, plan.Name.ValueString())
+		// its target environment, if configured, at Baseten's defaults, so
+		// environment settings have to be applied after it rather than before.
+		result, pushDiags := r.pushModel(ctx, push, plan.Environments, "", teamID, plan.Name.ValueString())
 		resp.Diagnostics.Append(pushDiags...)
 		if resp.Diagnostics.HasError() {
 			return
@@ -713,7 +714,7 @@ func (r *modelResource) updatePush(
 		return false, diags
 	}
 
-	result, pushDiags := r.pushModel(ctx, push, state.ID.ValueString(), "", state.Name.ValueString())
+	result, pushDiags := r.pushModel(ctx, push, plan.Environments, state.ID.ValueString(), "", state.Name.ValueString())
 	diags.Append(pushDiags...)
 	// A result means Baseten created the deployment. Waiting for it to settle can
 	// still fail, by timing out or by the deployment failing to build, and neither
@@ -824,6 +825,7 @@ func (r *modelResource) settlePushSourceHash(
 func (r *modelResource) pushModel(
 	ctx context.Context,
 	push modelPushModel,
+	environments types.Map,
 	modelID, teamID, modelName string,
 ) (*client.PushModelResult, diag.Diagnostics) {
 	var diags diag.Diagnostics
@@ -843,6 +845,8 @@ func (r *modelResource) pushModel(
 		return nil, diags
 	}
 	defer source.Close()
+
+	source.options.CreateEnvironmentIfMissing = modelPushCreatesEnvironment(push, environments)
 
 	result, pushDiags := source.Push(ctx, r.client, modelID, teamID, push.Wait.ValueBool())
 	diags.Append(pushDiags...)

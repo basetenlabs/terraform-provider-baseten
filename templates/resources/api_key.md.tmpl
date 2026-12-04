@@ -15,10 +15,16 @@ description: |-
 
 ## Rotating a key
 
-Rotation happens on `terraform apply`, not on a schedule Baseten keeps. Keys have
-no server-side expiration, so nothing rotates unless something keeps applying.
+Rotation happens on `terraform apply`, not on a schedule Baseten keeps. A key
+that reaches `expires_at` stops working, but Baseten still lists it, so nothing
+replaces it until an apply moves `expires_at`. The plan warns about an expired
+key. Set `expires_at` later than the rotation is due, to leave time for an apply.
 
 {{ tffile "examples/resources/baseten_api_key/resource-rotating.tf" }}
+
+Personal keys must expire within 90 days, or sooner if your organization sets a
+lower limit. Other keys must expire within the organization's limit when it sets
+one, and otherwise may omit `expires_at`.
 
 Terraform destroys the old key and creates its replacement under the same name
 within the one apply, so there are a few seconds in which no valid key exists.
@@ -42,12 +48,9 @@ to keys that have one, or vary it:
 
 ```terraform
 resource "baseten_api_key" "inference" {
-  name = "inference-${time_rotating.inference.rfc3339}"
-  type = "WORKSPACE_INVOKE"
-
-  rotate_when_changed = {
-    rotated_at = time_rotating.inference.rfc3339
-  }
+  name       = "inference-${time_rotating.inference.rfc3339}"
+  type       = "WORKSPACE_INVOKE"
+  expires_at = timeadd(time_rotating.inference.rfc3339, "720h")
 
   lifecycle {
     create_before_destroy = true
