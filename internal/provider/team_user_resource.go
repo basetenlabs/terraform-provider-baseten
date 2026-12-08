@@ -106,6 +106,10 @@ func (r *teamUserResource) ValidateConfig(ctx context.Context, req resource.Vali
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// An unknown value may still resolve to null, so wait until both are known.
+	if config.UserID.IsUnknown() || config.UserEmail.IsUnknown() {
+		return
+	}
 	if config.UserID.IsNull() == config.UserEmail.IsNull() {
 		resp.Diagnostics.AddError("Invalid user attributes", "Set exactly one of user_id or user_email.")
 	}

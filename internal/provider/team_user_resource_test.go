@@ -34,6 +34,8 @@ func TestTeamUserResourceValidateConfig(t *testing.T) {
 		{name: "UserEmail", userEmail: "alice@example.com"},
 		{name: "Both", userID: "user-1", userEmail: "alice@example.com", wantError: true},
 		{name: "Neither", wantError: true},
+		// Either may still resolve to null, so the check waits for apply.
+		{name: "BothUnknown", userID: tftypes.UnknownValue, userEmail: tftypes.UnknownValue},
 	}
 
 	for _, test := range tests {
