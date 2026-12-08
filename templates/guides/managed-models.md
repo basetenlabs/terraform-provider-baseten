@@ -95,8 +95,11 @@ apply returns as soon as the deployment is created.
 
 ## What deploys
 
-A push happens when the source changes, or when a `push.triggers` entry changes.
-Everything else in `push` is an argument the next push will use, so editing
+A push happens when the source changes, when `push.region` changes, or when a
+`push.triggers` entry changes. A deployment's region is fixed when it is created,
+so moving the model to another region takes a new deployment, the same as
+running `baseten model push --region` again. The `baseten_regions` data source
+lists the region slugs available, like `baseten org regions`. Everything else in `push` is an argument the next push will use, so editing
 `labels` or `deployment_name` deploys nothing. The plan says which it is and
 names the files that changed. See
 [What causes a push](../resources/model#what-causes-a-push).

@@ -64,6 +64,7 @@ type modelResourceModel struct {
 	Push                          types.Object   `tfsdk:"push"`
 	Environments                  types.Map      `tfsdk:"environments"`
 	DeploymentID                  types.String   `tfsdk:"deployment_id"`
+	DeploymentRegion              types.String   `tfsdk:"deployment_region"`
 	CreatedAt                     types.String   `tfsdk:"created_at"`
 	Timeouts                      timeouts.Value `tfsdk:"timeouts"`
 }
@@ -195,6 +196,15 @@ func (r *modelResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
+			"deployment_region": schema.StringAttribute{
+				MarkdownDescription: "Slug of the region the deployment Terraform last pushed was placed in, " +
+					"as Baseten reports it. Shows where Baseten put it when `push.region` is unset. Null in " +
+					"adopted mode, and when Baseten reports no region for the deployment.",
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
 			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{Create: true, Update: true}),
 		},
 	}
@@ -225,6 +235,16 @@ func (r *modelResource) ValidateConfig(ctx context.Context, req resource.Validat
 			)
 		}
 		return
+	}
+
+	// An empty slug reads as a choice but means nothing to Baseten, which would
+	// pick a region just as it does when region is unset.
+	if push.Region.ValueString() == "" && modelIsSet(push.Region) {
+		resp.Diagnostics.AddAttributeError(
+			modelPushPath("region"),
+			"Empty region",
+			"push.region cannot be an empty string. Set a region slug, or leave it unset to let Baseten choose.",
+		)
 	}
 
 	switch {
@@ -364,6 +384,7 @@ func (r *modelResource) modifyPushPlan(ctx context.Context, req resource.ModifyP
 		// plan, but adopted mode reports no deployment and the apply nulls it. The
 		// plan has to say so, or the apply returns a value the plan did not promise.
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("deployment_id"), types.StringNull())...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("deployment_region"), types.StringNull())...)
 	}
 	if !hasPush {
 		return
@@ -435,12 +456,20 @@ func (r *modelResource) modifyPushPlan(ctx context.Context, req resource.ModifyP
 		)
 
 	case modelPushDeploys(plannedPush, statePush):
-		detail := "Applying this pushes a new deployment."
+		reasons := make([]string, 0, 2)
 		if changeSummary != "" {
-			detail = fmt.Sprintf("Applying this pushes a new deployment: %s.", changeSummary)
+			reasons = append(reasons, changeSummary)
+		}
+		if regionChange := modelPushRegionChange(plannedPush, statePush); regionChange != "" {
+			reasons = append(reasons, regionChange)
+		}
+		detail := "Applying this pushes a new deployment."
+		if len(reasons) > 0 {
+			detail = fmt.Sprintf("Applying this pushes a new deployment: %s.", strings.Join(reasons, "; "))
 		}
 		resp.Diagnostics.AddAttributeWarning(path.Root("push"), "A new deployment will be pushed", detail)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("deployment_id"), types.StringUnknown())...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("deployment_region"), types.StringUnknown())...)
 
 		// Have Baseten check the configuration now, so a bad one fails the plan
 		// rather than the apply. Only on a plan that will actually push: doing it
@@ -517,6 +546,7 @@ func (r *modelResource) Create(ctx context.Context, req resource.CreateRequest, 
 	// so it arrives unknown and has to be settled here whether or not this
 	// creates a deployment. Leaving it unknown fails the apply.
 	plan.DeploymentID = types.StringNull()
+	plan.DeploymentRegion = types.StringNull()
 
 	switch {
 	case !found && !hasPush:
@@ -532,7 +562,7 @@ func (r *modelResource) Create(ctx context.Context, req resource.CreateRequest, 
 			return
 		}
 		model = result.Model
-		plan.DeploymentID = types.StringValue(result.Deployment.Id)
+		applyDeploymentToModel(&plan, result.Deployment)
 	}
 	// Anything else takes over a model that already exists, pushing nothing, so
 	// whatever is already deployed keeps serving. That covers both adopted mode
@@ -672,7 +702,7 @@ func (r *modelResource) Update(ctx context.Context, req resource.UpdateRequest, 
 }
 
 // updatePush pushes when something that deploys changed, which is the source's
-// identity or the explicit triggers. Everything else in `push` is an argument the
+// identity, the region or the explicit triggers. Everything else in `push` is an argument the
 // next push will use, so it lands in state and does nothing else.
 //
 // The reported bool is whether a deployment was created, which decides what a
@@ -697,6 +727,7 @@ func (r *modelResource) updatePush(
 	// final push, so the deployment already running is left alone.
 	if !hasPush {
 		plan.DeploymentID = types.StringNull()
+		plan.DeploymentRegion = types.StringNull()
 		return false, diags
 	}
 	push, settleDiags := r.settlePushSourceHash(ctx, plan, push)
@@ -723,7 +754,7 @@ func (r *modelResource) updatePush(
 	if result == nil {
 		return false, diags
 	}
-	plan.DeploymentID = types.StringValue(result.Deployment.Id)
+	applyDeploymentToModel(plan, result.Deployment)
 	return true, diags
 }
 
@@ -1151,5 +1182,15 @@ func applyModelToModel(model *modelResourceModel, teamID string, apiModel *manag
 		model.TeamID = types.StringNull()
 	} else {
 		model.TeamID = types.StringValue(teamID)
+	}
+}
+
+// applyDeploymentToModel records the deployment a push created.
+func applyDeploymentToModel(model *modelResourceModel, deployment *managementapi.Deployment) {
+	model.DeploymentID = types.StringValue(deployment.Id)
+	if deployment.Region != nil && deployment.Region.Slug != "" {
+		model.DeploymentRegion = types.StringValue(deployment.Region.Slug)
+	} else {
+		model.DeploymentRegion = types.StringNull()
 	}
 }

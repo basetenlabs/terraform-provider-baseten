@@ -41,8 +41,10 @@ const (
 
 // modelPushModel describes a push and its arguments rather than desired state,
 // which is what lets the rule for when it runs fit in a sentence: a push happens
-// when the model source changes or when Triggers changes, and nothing else causes
-// one. Every other attribute is an argument the next push will use, the same way
+// when the model source, Region or Triggers changes, and nothing else causes
+// one. Region is the exception among the arguments because a deployment's region
+// is fixed when it is created: the only way Baseten offers to move a model to
+// another region is to push it again there, which is what changing it does. Every other attribute is an argument the next push will use, the same way
 // the Baseten CLI's flags apply to the push being run rather than to the
 // deployment already serving.
 //
@@ -55,6 +57,7 @@ type modelPushModel struct {
 	SourceHash              types.String  `tfsdk:"source_hash"`
 	Triggers                types.Map     `tfsdk:"triggers"`
 	Environment             types.String  `tfsdk:"environment"`
+	Region                  types.String  `tfsdk:"region"`
 	DeploymentName          types.String  `tfsdk:"deployment_name"`
 	Labels                  types.Map     `tfsdk:"labels"`
 	Wait                    types.Bool    `tfsdk:"wait"`
@@ -111,6 +114,16 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 				"deployed now, promote it outside Terraform.",
 			Optional: true,
 		},
+		"region": schema.StringAttribute{
+			MarkdownDescription: "Slug of the region to deploy the model in, the same value " +
+				"`baseten model push --region` takes. Leave unset to let Baseten choose. The " +
+				"`baseten_regions` data source, like `baseten org regions`, lists the slugs available to the " +
+				"organization or to a team.\n\n" +
+				"**Changing this pushes a new deployment** in the new region, because a deployment's region is " +
+				"fixed when it is created. As with any push, what happens to the deployment it replaces is up " +
+				"to the target environment's promotion cleanup strategy.",
+			Optional: true,
+		},
 		"wait": schema.BoolAttribute{
 			MarkdownDescription: "Whether to wait for a pushed deployment to finish deploying, failing the " +
 				"apply if it does not become active. Defaults to false, which returns as soon as the deployment " +
@@ -159,13 +172,30 @@ func modelPushPath(attribute string) path.Path {
 }
 
 // modelPushDeploys reports whether the difference between two pushes deploys
-// anything. Only the source's identity and the explicit triggers do.
+// anything. Only the source's identity, the region and the explicit triggers do.
 //
 // planned.SourceHash has to be settled first: an unknown hash compares unequal to
 // everything, which pushes, and that is the safe answer but not a decision this
 // should make by accident.
 func modelPushDeploys(planned, prior modelPushModel) bool {
-	return !planned.SourceHash.Equal(prior.SourceHash) || !planned.Triggers.Equal(prior.Triggers)
+	return !planned.SourceHash.Equal(prior.SourceHash) ||
+		!planned.Region.Equal(prior.Region) ||
+		!planned.Triggers.Equal(prior.Triggers)
+}
+
+// modelPushRegionChange describes a change of region for the plan, or returns
+// an empty string when the region did not change.
+func modelPushRegionChange(planned, prior modelPushModel) string {
+	if planned.Region.Equal(prior.Region) {
+		return ""
+	}
+	describe := func(region types.String) string {
+		if !modelIsSet(region) {
+			return "a region Baseten chooses"
+		}
+		return fmt.Sprintf("%q", region.ValueString())
+	}
+	return fmt.Sprintf("region changes from %s to %s", describe(prior.Region), describe(planned.Region))
 }
 
 // modelPushDeferredChanges names the arguments that changed without a push to
@@ -291,6 +321,7 @@ func modelPushResolveSource(ctx context.Context, push modelPushModel, modelName 
 
 	source.options.DeploymentName = push.DeploymentName.ValueString()
 	source.options.EnvironmentName = push.Environment.ValueString()
+	source.options.Region = push.Region.ValueString()
 	source.options.PreserveEnvInstanceType = push.PreserveEnvInstanceType.ValueBool()
 	if modelIsSet(push.DeployTimeoutMinutes) {
 		source.options.DeployTimeoutMinutes = int(push.DeployTimeoutMinutes.ValueInt64())

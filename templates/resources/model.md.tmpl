@@ -52,8 +52,8 @@ carry model code, and comments in it are not preserved.
 Managed mode only. An adopted model has no `push` block, so Terraform never
 deploys to it and nothing in this section applies.
 
-A push happens when the source changes, or when a `triggers` entry changes.
-Nothing else in `push` deploys anything.
+A push happens when the source changes, when `region` changes, or when a
+`triggers` entry changes. Nothing else in `push` deploys anything.
 
 ```terraform
 push = {
@@ -66,6 +66,11 @@ push = {
   triggers = {
     hf_token_rotated = "2026-08-01"
   }
+
+  # Pushes. A deployment's region is fixed when it is created, so moving the
+  # model is a new deployment, as with `baseten model push --region`. Read the
+  # slugs from the baseten_regions data source rather than hardcoding them.
+  region = "eu"
 
   # None of these push. They apply to the next push, the way a flag applies to
   # the push you are running rather than to the deployment already serving.
