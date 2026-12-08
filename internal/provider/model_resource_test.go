@@ -626,9 +626,11 @@ func TestModelResourceModifyPlanRemovingPushNullsDeploymentID(t *testing.T) {
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
 		DeploymentID:                  types.StringValue("deployment-1"),
+		DeploymentRegion:              types.StringValue("us"),
 		Push: testModelPushObject(t, modelPushModel{
 			ConfigDir:  types.StringValue(dir),
 			SourceHash: types.StringValue("hash-pushed"),
+			Region:     types.StringValue("us"),
 		}),
 	})}
 
@@ -646,6 +648,7 @@ func TestModelResourceModifyPlanRemovingPushNullsDeploymentID(t *testing.T) {
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
 		DeploymentID:                  types.StringValue("deployment-1"),
+		DeploymentRegion:              types.StringValue("us"),
 	})}
 
 	resp := &fwresource.ModifyPlanResponse{Plan: plan}
@@ -664,6 +667,11 @@ func TestModelResourceModifyPlanRemovingPushNullsDeploymentID(t *testing.T) {
 	}
 	if !planned.DeploymentID.IsNull() {
 		t.Errorf("got planned deployment_id %v, want null to match what the apply writes", planned.DeploymentID)
+	}
+	// deployment_region describes the same deployment, so it goes with it.
+	if !planned.DeploymentRegion.IsNull() {
+		t.Errorf("got planned deployment_region %v, want null to match what the apply writes",
+			planned.DeploymentRegion)
 	}
 }
 
@@ -754,6 +762,8 @@ func TestModelResourceCreateTakesOverExistingModel(t *testing.T) {
 		Push: testModelPushObject(t, modelPushModel{
 			ConfigDir:  types.StringValue(dir),
 			SourceHash: types.StringValue("hash-local"),
+			// A region is recorded as the baseline like the source, not pushed.
+			Region: types.StringValue("eu"),
 		}),
 	})}
 
@@ -777,6 +787,10 @@ func TestModelResourceCreateTakesOverExistingModel(t *testing.T) {
 	// Nothing was pushed, so no deployment is Terraform's.
 	if !got.DeploymentID.IsNull() {
 		t.Errorf("got deployment_id %v, want null", got.DeploymentID)
+	}
+	if !got.DeploymentRegion.IsNull() {
+		t.Errorf("got deployment_region %v, want null: nothing was pushed, whatever push.region says",
+			got.DeploymentRegion)
 	}
 	gotPush, _, diags := modelPushEntry(t.Context(), got.Push)
 	if diags.HasError() {

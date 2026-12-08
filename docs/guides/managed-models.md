@@ -160,7 +160,9 @@ older code, and it corrects itself on the next edit but silently.
 
 1. Check out the commit you last pushed.
 1. Write the resource with `push`, pointing `config_dir` at the directory you
-   run `baseten model push` from.
+   run `baseten model push` from. If you push with `--region`, set the same slug
+   in `push.region`. Taking over records it without pushing, so a mismatch goes
+   unnoticed until the next push, which lands where the configuration says.
 1. `terraform plan`. It should report taking over, not pushing. Anything else
    means the directory does not match what is deployed.
 1. `terraform apply`.

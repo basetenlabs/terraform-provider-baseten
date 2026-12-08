@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-testing/compare"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
@@ -25,6 +26,10 @@ import (
 // It also omits push.environment, which is the common case: a deployment that
 // belongs to no environment. Nothing here manages environments either, so this
 // covers a model Terraform deploys to but does not organize.
+//
+// It also pushes into an explicit region, read from baseten_regions rather than
+// hardcoded, since which regions exist depends on the workspace. Baseten reporting
+// the deployment in that region is what proves the slug reached it.
 //
 // The most valuable assertion is again the implicit one. Storing a dynamic
 // value verbatim is the requirement that makes inline config work at all, since
@@ -53,11 +58,15 @@ func TestAccModelInlineConfig(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: fmt.Sprintf(`
+data "baseten_regions" "all" {}
+
 resource "baseten_model" "inline" {
   name                = %[1]q
   deletion_protection = false
 
   push = {
+    region = data.baseten_regions.all.regions[0].slug
+
     # No model_name: the provider fills it in from the resource, and one that
     # disagrees is rejected.
     config = {
@@ -85,6 +94,12 @@ resource "baseten_model" "inline" {
 						tfjsonpath.New("deployment_id"), knownvalue.NotNull()),
 					statecheck.ExpectKnownValue("baseten_model.inline",
 						tfjsonpath.New("push").AtMapKey("source_hash"), knownvalue.NotNull()),
+					// Baseten placed the deployment where it was asked to.
+					statecheck.CompareValuePairs(
+						"baseten_model.inline", tfjsonpath.New("deployment_region"),
+						"data.baseten_regions.all", tfjsonpath.New("regions").AtSliceIndex(0).AtMapKey("slug"),
+						compare.ValuesSame(),
+					),
 					// Held exactly as written, including the number's type,
 					// which is where reconstructing it would go wrong.
 					statecheck.ExpectKnownValue("baseten_model.inline",
