@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-testing/compare"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
@@ -27,9 +26,10 @@ import (
 // belongs to no environment. Nothing here manages environments either, so this
 // covers a model Terraform deploys to but does not organize.
 //
-// It also pushes into an explicit region, read from baseten_regions rather than
-// hardcoded, since which regions exist depends on the workspace. Baseten reporting
-// the deployment in that region is what proves the slug reached it.
+// It also reads baseten_regions, checking only that the workspace lists one.
+// The push sets no region: a listed region is not always one this deployment
+// can be scheduled in, which depends on the workspace and its capacity, so
+// pushing into a specific region is covered by unit tests instead.
 //
 // The most valuable assertion is again the implicit one. Storing a dynamic
 // value verbatim is the requirement that makes inline config work at all, since
@@ -65,8 +65,6 @@ resource "baseten_model" "inline" {
   deletion_protection = false
 
   push = {
-    region = data.baseten_regions.all.regions[0].slug
-
     # No model_name: the provider fills it in from the resource, and one that
     # disagrees is rejected.
     config = {
@@ -94,12 +92,8 @@ resource "baseten_model" "inline" {
 						tfjsonpath.New("deployment_id"), knownvalue.NotNull()),
 					statecheck.ExpectKnownValue("baseten_model.inline",
 						tfjsonpath.New("push").AtMapKey("source_hash"), knownvalue.NotNull()),
-					// Baseten placed the deployment where it was asked to.
-					statecheck.CompareValuePairs(
-						"baseten_model.inline", tfjsonpath.New("deployment_region"),
-						"data.baseten_regions.all", tfjsonpath.New("regions").AtSliceIndex(0).AtMapKey("slug"),
-						compare.ValuesSame(),
-					),
+					statecheck.ExpectKnownValue("data.baseten_regions.all",
+						tfjsonpath.New("regions").AtSliceIndex(0).AtMapKey("slug"), knownvalue.NotNull()),
 					// Held exactly as written, including the number's type,
 					// which is where reconstructing it would go wrong.
 					statecheck.ExpectKnownValue("baseten_model.inline",
