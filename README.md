@@ -3,13 +3,9 @@
 [![CI](https://github.com/basetenlabs/terraform-provider-baseten/actions/workflows/ci.yml/badge.svg)](https://github.com/basetenlabs/terraform-provider-baseten/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/basetenlabs/terraform-provider-baseten)](LICENSE)
 
-Terraform and OpenTofu provider for [Baseten](https://baseten.co). Manages the environments of models that
-already exist, manages workspace secrets, and can own a model's source and deploy it.
-
-[Provider documentation](https://registry.terraform.io/providers/basetenlabs/baseten/latest/docs), including a
-[getting started guide](https://registry.terraform.io/providers/basetenlabs/baseten/latest/docs/guides/getting-started),
-[adopted models](https://registry.terraform.io/providers/basetenlabs/baseten/latest/docs/guides/adopted-models),
-and [managed models](https://registry.terraform.io/providers/basetenlabs/baseten/latest/docs/guides/managed-models).
+Terraform and OpenTofu provider for [Baseten](https://baseten.co). See the
+[provider documentation](https://registry.terraform.io/providers/basetenlabs/baseten/latest/docs) for its resources,
+data sources, and guides.
 
 ⚠️ Resources and attributes may change between releases until this provider reaches 1.0.
 

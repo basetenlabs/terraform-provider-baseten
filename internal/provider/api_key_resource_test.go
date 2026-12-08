@@ -3,6 +3,7 @@ package provider
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/basetenlabs/baseten-go/client/managementapi"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
@@ -134,7 +135,7 @@ func TestAPIKeyResourceCreate(t *testing.T) {
 	}
 }
 
-func TestAPIKeyResourceCreateSendsNameAndModelIDs(t *testing.T) {
+func TestAPIKeyResourceCreateSendsOptionalAttributes(t *testing.T) {
 	ctx := t.Context()
 	r := newAPIKeyResource()
 	apiKeySchema, objectType := apiKeyTestSchema(t, r)
@@ -148,6 +149,7 @@ func TestAPIKeyResourceCreateSendsNameAndModelIDs(t *testing.T) {
 	values["model_ids"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{
 		tftypes.NewValue(tftypes.String, "model-a"),
 	})
+	values["expires_at"] = tftypes.NewValue(tftypes.String, "2027-01-02T03:04:05-05:00")
 	planRaw := tftypes.NewValue(objectType, values)
 
 	resp := &fwresource.CreateResponse{State: tfsdk.State{Schema: apiKeySchema, Raw: planRaw}}
@@ -183,6 +185,12 @@ func TestAPIKeyResourceCreateSendsNameAndModelIDs(t *testing.T) {
 	}
 	if len(*sent.ModelIds) != 1 || (*sent.ModelIds)[0] != "model-a" {
 		t.Errorf("got model_ids %v, want [model-a]", *sent.ModelIds)
+	}
+	wantExpiresAt := time.Date(2027, 1, 2, 8, 4, 5, 0, time.UTC)
+	if sent.ExpiresAt == nil {
+		t.Errorf("got no expires_at in the request, want %v", wantExpiresAt)
+	} else if !sent.ExpiresAt.Equal(wantExpiresAt) {
+		t.Errorf("got expires_at %v, want %v", *sent.ExpiresAt, wantExpiresAt)
 	}
 }
 
@@ -267,28 +275,54 @@ func TestAPIKeyResourceReadPopulatesTeamName(t *testing.T) {
 
 func TestAPIKeyResourceRead(t *testing.T) {
 	name := "ci"
+	expiresAt := time.Date(2027, 1, 2, 8, 4, 5, 0, time.UTC)
+	listedKey := managementapi.APIKeyInfo{
+		Prefix:    "abcd1234",
+		Name:      &name,
+		Type:      managementapi.APIKeyCategory_WORKSPACE_INVOKE,
+		ModelIds:  &[]string{"model-a"},
+		ExpiresAt: &expiresAt,
+	}
 	tests := []struct {
-		name      string
-		keys      []managementapi.APIKeyInfo
-		wantGone  bool
-		wantName  string
-		wantType  string
-		wantModel []string
+		name           string
+		keys           []managementapi.APIKeyInfo
+		stateExpiresAt *string
+		wantGone       bool
+		wantName       string
+		wantType       string
+		wantModel      []string
+		wantExpiresAt  string
 	}{
 		{
 			name: "RefreshesFromList",
 			keys: []managementapi.APIKeyInfo{
 				{Prefix: "other999", Type: managementapi.APIKeyCategory_WORKSPACE_MANAGE_ALL},
-				{
-					Prefix:   "abcd1234",
-					Name:     &name,
-					Type:     managementapi.APIKeyCategory_WORKSPACE_INVOKE,
-					ModelIds: &[]string{"model-a"},
-				},
+				listedKey,
 			},
-			wantName:  name,
-			wantType:  string(managementapi.APIKeyCategory_WORKSPACE_INVOKE),
-			wantModel: []string{"model-a"},
+			wantName:      name,
+			wantType:      string(managementapi.APIKeyCategory_WORKSPACE_INVOKE),
+			wantModel:     []string{"model-a"},
+			wantExpiresAt: "2027-01-02T08:04:05Z",
+		},
+		{
+			// Baseten reports the time in UTC, so a configured offset naming the same
+			// instant must survive, or the key would be replaced on every apply.
+			name:           "KeepsExpiresAtOffsetForSameInstant",
+			keys:           []managementapi.APIKeyInfo{listedKey},
+			stateExpiresAt: new("2027-01-02T03:04:05-05:00"),
+			wantName:       name,
+			wantType:       string(managementapi.APIKeyCategory_WORKSPACE_INVOKE),
+			wantModel:      []string{"model-a"},
+			wantExpiresAt:  "2027-01-02T03:04:05-05:00",
+		},
+		{
+			name:           "RefreshesChangedExpiresAt",
+			keys:           []managementapi.APIKeyInfo{listedKey},
+			stateExpiresAt: new("2027-01-02T04:04:05-05:00"),
+			wantName:       name,
+			wantType:       string(managementapi.APIKeyCategory_WORKSPACE_INVOKE),
+			wantModel:      []string{"model-a"},
+			wantExpiresAt:  "2027-01-02T08:04:05Z",
 		},
 		{
 			// The list holds only keys that have not been revoked, so a rotated or
@@ -313,6 +347,9 @@ func TestAPIKeyResourceRead(t *testing.T) {
 			values := apiKeyTestValues()
 			values["prefix"] = tftypes.NewValue(tftypes.String, "abcd1234")
 			values["api_key"] = tftypes.NewValue(tftypes.String, "abcd1234.Zm9vYmFy")
+			if test.stateExpiresAt != nil {
+				values["expires_at"] = tftypes.NewValue(tftypes.String, *test.stateExpiresAt)
+			}
 			stateRaw := tftypes.NewValue(objectType, values)
 
 			resp := &fwresource.ReadResponse{State: tfsdk.State{Schema: apiKeySchema, Raw: stateRaw}}
@@ -352,9 +389,60 @@ func TestAPIKeyResourceRead(t *testing.T) {
 					t.Errorf("got model_ids[%d] %q, want %q", i, modelIDs[i], want)
 				}
 			}
+			if got.ExpiresAt.ValueString() != test.wantExpiresAt {
+				t.Errorf("got expires_at %q, want %q", got.ExpiresAt.ValueString(), test.wantExpiresAt)
+			}
 			// The value is never returned by a read, so it survives from prior state.
 			if got.APIKey.ValueString() != "abcd1234.Zm9vYmFy" {
 				t.Errorf("got api_key %q, want it preserved from state", got.APIKey.ValueString())
+			}
+		})
+	}
+}
+
+// Baseten still lists an expired key, so without the warning the plan would be
+// empty while the key no longer authenticates.
+func TestAPIKeyResourceModifyPlanWarnsWhenExpired(t *testing.T) {
+	past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	tests := []struct {
+		name        string
+		stateExpiry string
+		planExpiry  string
+		wantWarning bool
+	}{
+		{name: "Expired", stateExpiry: past, planExpiry: past, wantWarning: true},
+		{name: "NotExpired", stateExpiry: future, planExpiry: future},
+		{name: "ExpiredButReplaced", stateExpiry: past, planExpiry: future},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			r := newAPIKeyResource()
+			apiKeySchema, objectType := apiKeyTestSchema(t, r)
+
+			stateValues := apiKeyTestValues()
+			stateValues["prefix"] = tftypes.NewValue(tftypes.String, "abcd1234")
+			stateValues["expires_at"] = tftypes.NewValue(tftypes.String, test.stateExpiry)
+			stateRaw := tftypes.NewValue(objectType, stateValues)
+
+			planValues := apiKeyTestValues()
+			planValues["prefix"] = tftypes.NewValue(tftypes.String, "abcd1234")
+			planValues["expires_at"] = tftypes.NewValue(tftypes.String, test.planExpiry)
+			planRaw := tftypes.NewValue(objectType, planValues)
+
+			resp := &fwresource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: apiKeySchema, Raw: planRaw}}
+			r.(*apiKeyResource).ModifyPlan(ctx, fwresource.ModifyPlanRequest{
+				State: tfsdk.State{Schema: apiKeySchema, Raw: stateRaw},
+				Plan:  tfsdk.Plan{Schema: apiKeySchema, Raw: planRaw},
+			}, resp)
+
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("got diagnostics %v, want none", resp.Diagnostics)
+			}
+			if got := resp.Diagnostics.WarningsCount() > 0; got != test.wantWarning {
+				t.Errorf("got warning %v, want %v: %v", got, test.wantWarning, resp.Diagnostics)
 			}
 		})
 	}
@@ -383,6 +471,7 @@ func apiKeyTestValues() map[string]tftypes.Value {
 		"model_ids":           tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, nil),
 		"team_id":             tftypes.NewValue(tftypes.String, nil),
 		"team_name":           tftypes.NewValue(tftypes.String, nil),
+		"expires_at":          tftypes.NewValue(tftypes.String, nil),
 		"rotate_when_changed": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, nil),
 		"api_key":             tftypes.NewValue(tftypes.String, nil),
 		"prefix":              tftypes.NewValue(tftypes.String, nil),

@@ -227,6 +227,12 @@ environments = {
   settings that apply asked for. The apply that creates the model is inverted,
   since the model has to exist first, so a new model's first deployment always
   rolls out on Baseten's defaults.
+- A push into an environment named here creates it if the model does not have
+  it yet, which is how the apply that creates a model can push straight into
+  `staging`. Every model has production, so a push with `push.environment`
+  unset or set to `production` works with or without a `production` entry,
+  which is there only to manage its settings. Any other environment has to be
+  named here or already exist, or the push fails.
 
 ## Waiting and timeouts
 
@@ -363,13 +369,13 @@ Changing this does not push. It applies to the next push.
 - `deployment_name` (String) Name for the deployment a push creates. Names are unique per model and a push never removes the deployment it replaces, so a literal name can be pushed only once. Leave unset to let Baseten assign `deployment-N`.
 
 Changing this does not push, and does not rename the deployment already running. It applies to the next push.
-- `environment` (String) Environment the next push deploys into, created if it does not exist.
+- `environment` (String) Environment the next push deploys into. A push to `production`, which every model has, or with this unset, always has an environment to land in. So does a push to an environment configured in `environments`: the push creates it when the model does not have it yet, which is what lets one apply create a model and push straight into a new environment. Any other environment must already exist on the model, or the push fails.
 
 Changing this does not push, and does not move the deployment already running. It applies to the next push, the same way `--environment` applies to `baseten model push`. To move what is deployed now, promote it outside Terraform.
 - `labels` (Map of String) Labels for the deployment a push creates.
 
 Changing this does not push, and does not relabel the deployment already running. It applies to the next push.
-- `preserve_env_instance_type` (Boolean) Whether a push into `environment` keeps that environment's current instance type instead of the one in the configuration. Defaults to true at Baseten.
+- `preserve_env_instance_type` (Boolean) Whether a push into `environment` keeps that environment's current instance type instead of the one in the configuration. Defaults to false.
 
 Changing this does not push. It applies to the next push.
 - `source_hash` (String) How the provider recognizes that the source changed. Left unset it is computed: from the files `config_dir` uploads, or from the canonical form of an inline `config`. Hashing a directory reads all of it on every plan, so set this to skip that on a large one, supplying any value that changes when the source does, such as a commit SHA.

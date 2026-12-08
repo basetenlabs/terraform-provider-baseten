@@ -313,14 +313,14 @@ func modelAutoscalingUpdate(ctx context.Context, object types.Object) (*manageme
 
 // modelPromotionUpdate builds the promotion payload, splitting the provider's
 // single rolling_deploy attribute back into the API's boolean and config.
-func modelPromotionUpdate(ctx context.Context, object types.Object) (*managementapi.UpdatePromotionSettings, diag.Diagnostics) {
+func modelPromotionUpdate(ctx context.Context, object types.Object) (*managementapi.UpdateModelPromotionSettings, diag.Diagnostics) {
 	var settings modelPromotionModel
 	diags := object.As(ctx, &settings, modelObjectAsOptions)
 	if diags.HasError() {
 		return nil, diags
 	}
 
-	update := managementapi.UpdatePromotionSettings{
+	update := managementapi.UpdateModelPromotionSettings{
 		RedeployOnPromotion:   modelBoolPointer(settings.RedeployOnPromotion),
 		RampUpWhilePromoting:  modelBoolPointer(settings.RampUpWhilePromoting),
 		RampUpDurationSeconds: modelIntPointer(settings.RampUpDurationSeconds),

@@ -4,7 +4,7 @@ subcategory: ""
 description: |-
   An API key, for authenticating against the Baseten API.
   Baseten returns a key's value once, when it is created, so api_key is stored in Terraform state. Treat the state as a secret.
-  There is no endpoint for changing an existing key, so every attribute replaces the key when it changes. That is what makes rotation work: change rotate_when_changed and the next apply revokes the old key and mints a new one.
+  There is no endpoint for changing an existing key, so every attribute replaces the key when it changes. That is what makes rotation work: change expires_at or rotate_when_changed and the next apply revokes the old key and mints a new one.
   Unlike baseten_secret, this resource has no deletion_protection attribute, because a guard on deletion would also block rotation: Terraform replaces a resource by destroying it and creating it again. Use lifecycle { prevent_destroy = true } to pin one key, accepting that it blocks rotation too.
 ---
 
@@ -14,7 +14,7 @@ An API key, for authenticating against the Baseten API.
 
 Baseten returns a key's value once, when it is created, so `api_key` is stored in Terraform state. Treat the state as a secret.
 
-There is no endpoint for changing an existing key, so every attribute replaces the key when it changes. That is what makes rotation work: change `rotate_when_changed` and the next apply revokes the old key and mints a new one.
+There is no endpoint for changing an existing key, so every attribute replaces the key when it changes. That is what makes rotation work: change `expires_at` or `rotate_when_changed` and the next apply revokes the old key and mints a new one.
 
 Unlike `baseten_secret`, this resource has no `deletion_protection` attribute, because a guard on deletion would also block rotation: Terraform replaces a resource by destroying it and creating it again. Use `lifecycle { prevent_destroy = true }` to pin one key, accepting that it blocks rotation too.
 
@@ -37,27 +37,31 @@ output "inference_api_key" {
 
 ## Rotating a key
 
-Rotation happens on `terraform apply`, not on a schedule Baseten keeps. Keys have
-no server-side expiration, so nothing rotates unless something keeps applying.
+Rotation happens on `terraform apply`, not on a schedule Baseten keeps. A key
+that reaches `expires_at` stops working, but Baseten still lists it, so nothing
+replaces it until an apply moves `expires_at`. The plan warns about an expired
+key. Set `expires_at` later than the rotation is due, to leave time for an apply.
 
 ```terraform
 # Rotation is driven by terraform apply. time_rotating, from the hashicorp/time
-# provider, shows a diff once its window has elapsed; any change to
-# rotate_when_changed replaces the key. Do not use timestamp() here, which
-# changes on every plan.
+# provider, shows a diff once its window has elapsed, which moves expires_at and
+# replaces the key. The key expires 10 days after its rotation is due, so there
+# is that long to run an apply before it stops working. Do not use timestamp()
+# here, which changes on every plan.
 resource "time_rotating" "inference" {
-  rotation_days = 30
+  rotation_days = 20
 }
 
 resource "baseten_api_key" "inference" {
-  name = "inference"
-  type = "WORKSPACE_INVOKE"
-
-  rotate_when_changed = {
-    rotated_at = time_rotating.inference.rfc3339
-  }
+  name       = "inference"
+  type       = "WORKSPACE_INVOKE"
+  expires_at = timeadd(time_rotating.inference.rfc3339, "720h") # 30 days
 }
 ```
+
+Personal keys must expire within 90 days, or sooner if your organization sets a
+lower limit. Other keys must expire within the organization's limit when it sets
+one, and otherwise may omit `expires_at`.
 
 Terraform destroys the old key and creates its replacement under the same name
 within the one apply, so there are a few seconds in which no valid key exists.
@@ -81,12 +85,9 @@ to keys that have one, or vary it:
 
 ```terraform
 resource "baseten_api_key" "inference" {
-  name = "inference-${time_rotating.inference.rfc3339}"
-  type = "WORKSPACE_INVOKE"
-
-  rotate_when_changed = {
-    rotated_at = time_rotating.inference.rfc3339
-  }
+  name       = "inference-${time_rotating.inference.rfc3339}"
+  type       = "WORKSPACE_INVOKE"
+  expires_at = timeadd(time_rotating.inference.rfc3339, "720h")
 
   lifecycle {
     create_before_destroy = true
@@ -205,6 +206,7 @@ because Baseten reports a key's team by name only, and a configuration setting
 
 ### Optional
 
+- `expires_at` (String) Expiration time of the API key, in RFC 3339 format. Must be in the future. Personal keys must expire within 90 days, or sooner if your organization sets a lower limit. Team and organization keys require an expiration within your organization's limit when one is set; otherwise they may omit it. Derive it from a `time_rotating` resource so the key is replaced before it expires: an expired key still exists, so nothing else replaces it, and the plan only warns. Changing this creates a new key and deletes the old one.
 - `model_ids` (Set of String) IDs of the models the key is limited to, from `baseten_model.example.id` or `data.baseten_model.example.id`. Accepted only for `WORKSPACE_INVOKE` and `WORKSPACE_EXPORT_METRICS`; Baseten rejects it for every other `type`. When unset, the key reaches every model in its scope. Changing this creates a new key and deletes the old one.
 - `name` (String) Name of the API key. Must be unique among keys that have not been revoked, within a scope that depends on `type`: the team for workspace keys, whatever their type, the organization for `WORKSPACE_MANAGE_API_KEYS`, and your own keys for `PERSONAL`. Leave it unset to skip the uniqueness rule entirely. Changing this creates a new key and deletes the old one.
 - `rotate_when_changed` (Map of String) Arbitrary key/value pairs that replace the API key when they change, so a key can be rotated on an external condition such as a rotating timestamp. Pair it with the `time_rotating` resource rather than `timestamp()`, which changes on every plan.

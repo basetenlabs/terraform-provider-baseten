@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/basetenlabs/baseten-go/client/managementapi"
 	"github.com/hashicorp/terraform-plugin-testing/compare"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
@@ -20,10 +22,12 @@ import (
 // every run. A personal key is owned by the caller directly and leaves nothing.
 // The cost is that team_id and model_ids cannot be exercised, since Baseten
 // rejects both for personal keys; the unit tests cover how they are sent.
+// Personal keys must expire, within 90 days.
 const accAPIKeyConfig = `
 resource "baseten_api_key" "test" {
-  name = %q
-  type = "PERSONAL"
+  name       = %q
+  type       = "PERSONAL"
+  expires_at = %q
 
   rotate_when_changed = {
     rotated_at = %q
@@ -41,6 +45,7 @@ func TestAccAPIKey(t *testing.T) {
 
 	keyName := "tf-acc-" + accRandomSuffix(t)
 	t.Cleanup(func() { accDeleteAPIKeysByName(t, keyName) })
+	expiresAt := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339)
 
 	// Rotation has to replace the key, which is the opposite of the secret
 	// resource, whose ID survives a rotation of its value.
@@ -61,10 +66,12 @@ func TestAccAPIKey(t *testing.T) {
 		},
 		Steps: []resource.TestStep{
 			{
-				Config: fmt.Sprintf(accAPIKeyConfig, keyName, "first"),
+				Config: fmt.Sprintf(accAPIKeyConfig, keyName, expiresAt, "first"),
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue("baseten_api_key.test",
 						tfjsonpath.New("api_key"), knownvalue.NotNull()),
+					statecheck.ExpectKnownValue("baseten_api_key.test",
+						tfjsonpath.New("expires_at"), knownvalue.StringExact(expiresAt)),
 					statecheck.ExpectKnownValue("baseten_api_key.test",
 						tfjsonpath.New("prefix"), knownvalue.NotNull()),
 					// Unset means the organization's default team.
@@ -84,7 +91,7 @@ func TestAccAPIKey(t *testing.T) {
 			// Rotation: the trigger is the only thing that changed, and it has to
 			// have produced a different key, with the first one revoked.
 			{
-				Config: fmt.Sprintf(accAPIKeyConfig, keyName, "second"),
+				Config: fmt.Sprintf(accAPIKeyConfig, keyName, expiresAt, "second"),
 				ConfigStateChecks: []statecheck.StateCheck{
 					prefixReplaced.AddStateValue("baseten_api_key.test", tfjsonpath.New("prefix")),
 				},
@@ -126,7 +133,7 @@ func TestAccAPIKey(t *testing.T) {
 func accAPIKeyPrefixesByName(ctx context.Context, t *testing.T, name string) []string {
 	t.Helper()
 
-	keys, err := accClient(t).API().GetApiKeys(ctx)
+	keys, err := accClient(t).API().GetApiKeys(ctx, managementapi.GetV1ApiKeysParams{})
 	if err != nil {
 		t.Fatalf("listing API keys: %v", err)
 	}
@@ -144,7 +151,7 @@ func accAPIKeyPrefixesByName(ctx context.Context, t *testing.T, name string) []s
 func accAPIKeyExists(ctx context.Context, t *testing.T, prefix string) bool {
 	t.Helper()
 
-	keys, err := accClient(t).API().GetApiKeys(ctx)
+	keys, err := accClient(t).API().GetApiKeys(ctx, managementapi.GetV1ApiKeysParams{})
 	if err != nil {
 		t.Fatalf("listing API keys: %v", err)
 	}
