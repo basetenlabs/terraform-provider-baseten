@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/compare"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -107,6 +108,9 @@ data "baseten_model" "test" {
 			// Retune production and create staging. Settings must never deploy
 			// anything, which the deployment_id comparison pins.
 			{
+				// Promotions roll by default, and Baseten rejects autoscaling
+				// changes mid-roll, which is not what this step is about.
+				PreConfig: func() { accFinishPromotion(t, modelName, "production") },
 				Config: fmt.Sprintf(`
 resource "baseten_model" "test" {
   name = %[1]q
@@ -381,4 +385,45 @@ resource "baseten_model" "test" {
 			},
 		},
 	})
+}
+
+// accFinishPromotion rolls forward any in-progress promotion into an environment
+// and waits for it to finish.
+func accFinishPromotion(t *testing.T, modelName, envName string) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), accPromotionTimeout)
+	defer cancel()
+
+	modelID := accFindModelByName(ctx, t, modelName)
+	if modelID == "" {
+		t.Fatalf("model %q not found", modelName)
+	}
+
+	signaled := false
+	for {
+		environment, err := accClient(t).API().GetModelsEnvironmentsEnvName(ctx, modelID, envName)
+		if err != nil {
+			t.Fatalf("reading environment %q: %v", envName, err)
+		}
+		promotion := environment.InProgressPromotion
+		if promotion == nil {
+			return
+		}
+		if promotion.ErrorMessage != nil {
+			t.Fatalf("promotion into %q failed: %s", envName, *promotion.ErrorMessage)
+		}
+		// Rolling forward is a signal, so the promotion finishes some time after.
+		if !signaled {
+			if _, err := accClient(t).API().PostModelsEnvironmentsForceRollForwardPromotion(ctx, modelID, envName); err != nil {
+				t.Fatalf("rolling forward the promotion into %q: %v", envName, err)
+			}
+			signaled = true
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("promotion into %q still in progress after %v", envName, accPromotionTimeout)
+		case <-time.After(accPromotionPollInterval):
+		}
+	}
 }

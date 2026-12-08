@@ -18,6 +18,13 @@ import (
 // body and therefore cannot use the test's own context.
 const accCleanupTimeout = 60 * time.Second
 
+// accPromotionTimeout bounds how long a promotion takes to finish once rolled
+// forward, and accPromotionPollInterval paces the checks.
+const (
+	accPromotionTimeout      = 5 * time.Minute
+	accPromotionPollInterval = 5 * time.Second
+)
+
 // accKeepModelEnvVar leaves a model behind for inspection, for questions the
 // test cannot answer, such as how long a deployment actually took to provision.
 // It only reaches models this teardown is responsible for: one whose destroy is
