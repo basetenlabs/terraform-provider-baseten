@@ -362,12 +362,18 @@ func (r *apiKeyResource) Read(ctx context.Context, req resource.ReadRequest, res
 		if !modelIDs.IsNull() || !apiKeyIsEmptySet(state.ModelIDs) {
 			state.ModelIDs = modelIDs
 		}
-		// An expired key is still listed, so it stays in state. The framework keeps
-		// the configured spelling of the time when it is semantically equal.
+		// An expired key is still listed, so it stays in state. Baseten reports the
+		// time in UTC, and the type's semantic equality compares offsets too, so the
+		// configured spelling is kept here whenever it names the same instant.
+		// Otherwise a time configured with another offset would read as changed and
+		// replace the key on every apply.
 		if key.ExpiresAt == nil {
 			state.ExpiresAt = timetypes.NewRFC3339Null()
 		} else {
-			state.ExpiresAt = timetypes.NewRFC3339TimeValue(*key.ExpiresAt)
+			stateExpiresAt, diags := state.ExpiresAt.ValueRFC3339Time()
+			if diags.HasError() || !stateExpiresAt.Equal(*key.ExpiresAt) {
+				state.ExpiresAt = timetypes.NewRFC3339TimeValue(*key.ExpiresAt)
+			}
 		}
 		// The team ID is not reported, so this is the only way an imported key
 		// learns which team owns it. team_id stays as it was, null for an import.

@@ -276,31 +276,53 @@ func TestAPIKeyResourceReadPopulatesTeamName(t *testing.T) {
 func TestAPIKeyResourceRead(t *testing.T) {
 	name := "ci"
 	expiresAt := time.Date(2027, 1, 2, 8, 4, 5, 0, time.UTC)
+	listedKey := managementapi.APIKeyInfo{
+		Prefix:    "abcd1234",
+		Name:      &name,
+		Type:      managementapi.APIKeyCategory_WORKSPACE_INVOKE,
+		ModelIds:  &[]string{"model-a"},
+		ExpiresAt: &expiresAt,
+	}
 	tests := []struct {
-		name          string
-		keys          []managementapi.APIKeyInfo
-		wantGone      bool
-		wantName      string
-		wantType      string
-		wantModel     []string
-		wantExpiresAt string
+		name           string
+		keys           []managementapi.APIKeyInfo
+		stateExpiresAt *string
+		wantGone       bool
+		wantName       string
+		wantType       string
+		wantModel      []string
+		wantExpiresAt  string
 	}{
 		{
 			name: "RefreshesFromList",
 			keys: []managementapi.APIKeyInfo{
 				{Prefix: "other999", Type: managementapi.APIKeyCategory_WORKSPACE_MANAGE_ALL},
-				{
-					Prefix:    "abcd1234",
-					Name:      &name,
-					Type:      managementapi.APIKeyCategory_WORKSPACE_INVOKE,
-					ModelIds:  &[]string{"model-a"},
-					ExpiresAt: &expiresAt,
-				},
+				listedKey,
 			},
 			wantName:      name,
 			wantType:      string(managementapi.APIKeyCategory_WORKSPACE_INVOKE),
 			wantModel:     []string{"model-a"},
 			wantExpiresAt: "2027-01-02T08:04:05Z",
+		},
+		{
+			// Baseten reports the time in UTC, so a configured offset naming the same
+			// instant must survive, or the key would be replaced on every apply.
+			name:           "KeepsExpiresAtOffsetForSameInstant",
+			keys:           []managementapi.APIKeyInfo{listedKey},
+			stateExpiresAt: new("2027-01-02T03:04:05-05:00"),
+			wantName:       name,
+			wantType:       string(managementapi.APIKeyCategory_WORKSPACE_INVOKE),
+			wantModel:      []string{"model-a"},
+			wantExpiresAt:  "2027-01-02T03:04:05-05:00",
+		},
+		{
+			name:           "RefreshesChangedExpiresAt",
+			keys:           []managementapi.APIKeyInfo{listedKey},
+			stateExpiresAt: new("2027-01-02T04:04:05-05:00"),
+			wantName:       name,
+			wantType:       string(managementapi.APIKeyCategory_WORKSPACE_INVOKE),
+			wantModel:      []string{"model-a"},
+			wantExpiresAt:  "2027-01-02T08:04:05Z",
 		},
 		{
 			// The list holds only keys that have not been revoked, so a rotated or
@@ -325,6 +347,9 @@ func TestAPIKeyResourceRead(t *testing.T) {
 			values := apiKeyTestValues()
 			values["prefix"] = tftypes.NewValue(tftypes.String, "abcd1234")
 			values["api_key"] = tftypes.NewValue(tftypes.String, "abcd1234.Zm9vYmFy")
+			if test.stateExpiresAt != nil {
+				values["expires_at"] = tftypes.NewValue(tftypes.String, *test.stateExpiresAt)
+			}
 			stateRaw := tftypes.NewValue(objectType, values)
 
 			resp := &fwresource.ReadResponse{State: tfsdk.State{Schema: apiKeySchema, Raw: stateRaw}}
