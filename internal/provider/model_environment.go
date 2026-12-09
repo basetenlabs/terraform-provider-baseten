@@ -86,11 +86,14 @@ func modelEnvironmentSchemaAttributes() map[string]schema.Attribute {
 		},
 		"autoscaling_schedules": schema.SingleNestedAttribute{
 			MarkdownDescription: "Autoscaling schedules for the environment, which override `autoscaling` " +
-				"while active. Left out, the current schedules are kept. Once set, `schedules` is the complete " +
-				"set, and removing this block later stops managing schedules without deleting them." +
-				modelPushedSettingDescription,
+				"while active. Left out, Terraform does not manage schedules: the current ones are kept and not " +
+				"read into state. Once set, `schedules` is the complete set, and removing this block later stops " +
+				"managing schedules without deleting them." + modelPushedSettingDescription,
+			// Not Computed, unlike the other settings: Terraform only keeps a prior
+			// value for an omitted nested attribute when everything inside it is
+			// computable, and schedules have required and configuration-only
+			// fields. So a block left out stays null, and Read keeps it null.
 			Optional:   true,
-			Computed:   true,
 			Attributes: modelAutoscalingSchedulesSchemaAttributes(),
 		},
 		"promotion": schema.SingleNestedAttribute{

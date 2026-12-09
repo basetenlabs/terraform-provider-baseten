@@ -633,7 +633,7 @@ func (r *modelResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		return
 	}
 
-	existing, diags := r.fetchEnvironments(ctx, model.Id)
+	existing, diags := r.fetchEnvironments(ctx, model.Id, modelSortedNames(stateEnvironments))
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -655,6 +655,12 @@ func (r *modelResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		// way, or the plan would diff forever: no schedules read back as null
 		// rather than an empty map, and start_at/end_at read back in UTC.
 		stateSchedules := stateEnvironments[name].AutoscalingSchedules
+		// Schedules are managed only while configured, which is when state has
+		// them, so an environment without them keeps none rather than adopting
+		// whatever Baseten has.
+		if !modelIsSet(stateSchedules) {
+			entry.AutoscalingSchedules = types.ObjectNull(attrTypesOf(modelAutoscalingSchedulesSchemaAttributes()))
+		}
 		if modelIsSet(stateSchedules) && modelIsSet(entry.AutoscalingSchedules) {
 			var stateSettings, readSettings modelAutoscalingSchedulesModel
 			resp.Diagnostics.Append(stateSchedules.As(ctx, &stateSettings, modelObjectAsOptions)...)
@@ -807,7 +813,10 @@ func (r *modelResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		targetPlanned, mapDiags := types.MapValue(modelEnvironmentObjectType(),
 			map[string]attr.Value{pushTarget: plannedEnvironments.Elements()[pushTarget]})
 		resp.Diagnostics.Append(mapDiags...)
-		if resp.Diagnostics.HasError() {
+		// Only this step's own errors stop it: the push may already have failed its
+		// wait, and the deployment it created still has to be recorded.
+		if mapDiags.HasError() {
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 			return
 		}
 		created, _, createdDiags := r.reconcileEnvironments(
@@ -1114,7 +1123,7 @@ func (r *modelResource) reconcileEnvironments(
 		return types.MapNull(environmentType), nil, diags
 	}
 
-	existing, existingDiags := r.fetchEnvironments(ctx, modelID)
+	existing, existingDiags := r.fetchEnvironments(ctx, modelID, modelSortedNames(plannedEntries))
 	diags.Append(existingDiags...)
 	if diags.HasError() {
 		return types.MapNull(environmentType), nil, diags
@@ -1259,16 +1268,26 @@ func (r *modelResource) reconcileEnvironments(
 	return environments, target, diags
 }
 
-func (r *modelResource) fetchEnvironments(ctx context.Context, modelID string) (map[string]*managementapi.Environment, diag.Diagnostics) {
+// fetchEnvironments reads the named environments, leaving out any that do not
+// exist. Each is read on its own because the environment list omits autoscaling
+// schedules.
+func (r *modelResource) fetchEnvironments(
+	ctx context.Context,
+	modelID string,
+	names []string,
+) (map[string]*managementapi.Environment, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	environments, err := r.client.API().GetModelsEnvironments(ctx, modelID)
-	if err != nil {
-		diags.AddError("Unable to read Baseten environments", err.Error())
-		return nil, diags
-	}
-	byName := make(map[string]*managementapi.Environment, len(environments.Environments))
-	for i := range environments.Environments {
-		byName[environments.Environments[i].Name] = &environments.Environments[i]
+	byName := make(map[string]*managementapi.Environment, len(names))
+	for _, name := range names {
+		environment, err := r.client.API().GetModelsEnvironmentsEnvName(ctx, modelID, name)
+		if err != nil {
+			if modelIsNotFound(err) {
+				continue
+			}
+			diags.AddError(fmt.Sprintf("Unable to read Baseten environment %q", name), err.Error())
+			return nil, diags
+		}
+		byName[name] = environment
 	}
 	return byName, diags
 }

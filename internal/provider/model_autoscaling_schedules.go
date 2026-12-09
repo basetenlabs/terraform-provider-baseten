@@ -419,10 +419,14 @@ func modelAutoscalingSchedulesUpdate(
 		update.Schedules = &upserts
 	}
 
+	// Only a configured map is the complete set. One that is not set leaves the
+	// schedules at Baseten alone.
 	var deletes []string
-	for name, existing := range currentByName {
-		if _, kept := plannedSchedules[name]; !kept {
-			deletes = append(deletes, existing.id)
+	if modelIsSet(settings.Schedules) {
+		for name, existing := range currentByName {
+			if _, kept := plannedSchedules[name]; !kept {
+				deletes = append(deletes, existing.id)
+			}
 		}
 	}
 	if len(deletes) > 0 {
@@ -470,9 +474,19 @@ func modelValidateAutoscalingSchedules(
 	if !modelIsSet(settings.Schedules) {
 		return
 	}
+	// A schedule taken from another resource can be unknown while planning, and
+	// cannot be decoded until it resolves, so it is validated then.
 	schedules := map[string]modelAutoscalingScheduleModel{}
-	if diags.Append(settings.Schedules.ElementsAs(ctx, &schedules, false)...); diags.HasError() {
-		return
+	for name, element := range settings.Schedules.Elements() {
+		object, ok := element.(types.Object)
+		if !ok || !modelIsSet(object) {
+			continue
+		}
+		var schedule modelAutoscalingScheduleModel
+		if diags.Append(object.As(ctx, &schedule, modelObjectAsOptions)...); diags.HasError() {
+			return
+		}
+		schedules[name] = schedule
 	}
 	for _, name := range modelSortedScheduleNames(schedules) {
 		schedule := schedules[name]

@@ -31,6 +31,14 @@ func TestAccModelManaged(t *testing.T) {
 	modelName := "tf-acc-" + accRandomSuffix(t)
 	sourceDir := writeAccModelSource(t, modelName)
 
+	// Baseten requires a one-time schedule to start in the future and end within
+	// 90 days, and reports it back in UTC, so staging's is written with an offset
+	// to prove the configured spelling survives a refresh.
+	launchZone := time.FixedZone("", -5*60*60)
+	launchStart := time.Now().In(launchZone).Truncate(time.Hour).Add(30 * 24 * time.Hour)
+	launchStartAt := launchStart.Format(time.RFC3339)
+	launchEndAt := launchStart.Add(time.Hour).Format(time.RFC3339)
+
 	// Registered before the first apply, so a run that dies mid-push still
 	// tears down, and because the destroy this test ends on deliberately leaves
 	// the model in place.
@@ -82,6 +90,7 @@ resource "baseten_model" "test" {
         schedules = {
           weekday-mornings = {
             cadence      = "DAILY"
+            enabled      = false
             weekdays     = ["MONDAY", "TUESDAY"]
             start_hour   = 8
             start_minute = 0
@@ -104,11 +113,11 @@ data "baseten_model" "test" {
 `, modelName, sourceDir),
 				// Runs after the apply and before the harness re-plans. Settings
 				// sent with a push land only when the promotion completes, which
-				// wait does not cover, so finish it here and the re-plan proves
+				// wait does not cover, so wait for it here and the re-plan proves
 				// they landed. It also leaves later steps free to change settings,
 				// which Baseten rejects mid-roll.
 				Check: func(*terraform.State) error {
-					accFinishPromotion(t, modelName, "production")
+					accWaitForPromotion(t, modelName, "production")
 					return nil
 				},
 				ConfigStateChecks: []statecheck.StateCheck{
@@ -160,6 +169,7 @@ resource "baseten_model" "test" {
         schedules = {
           weekday-mornings = {
             cadence      = "DAILY"
+            enabled      = false
             weekdays     = ["MONDAY", "TUESDAY"]
             start_hour   = 8
             start_minute = 0
@@ -183,8 +193,9 @@ resource "baseten_model" "test" {
         schedules = {
           launch = {
             cadence  = "ONE_TIME"
-            start_at = "2030-01-02T08:00:00-05:00"
-            end_at   = "2030-01-02T09:00:00-05:00"
+            enabled  = false
+            start_at = %[3]q
+            end_at   = %[4]q
             autoscaling = {
               min_replica = 0
               max_replica = 1
@@ -195,7 +206,7 @@ resource "baseten_model" "test" {
     }
   }
 }
-`, modelName, sourceDir),
+`, modelName, sourceDir, launchStartAt, launchEndAt),
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue("baseten_model.test",
 						tfjsonpath.New("environments").AtMapKey("production").
@@ -209,7 +220,7 @@ resource "baseten_model" "test" {
 						tfjsonpath.New("environments").AtMapKey("staging").
 							AtMapKey("autoscaling_schedules").AtMapKey("schedules").
 							AtMapKey("launch").AtMapKey("start_at"),
-						knownvalue.StringExact("2030-01-02T08:00:00-05:00")),
+						knownvalue.StringExact(launchStartAt)),
 					deploymentKept.AddStateValue("baseten_model.test", tfjsonpath.New("deployment_id")),
 				},
 			},
@@ -328,6 +339,7 @@ resource "baseten_model" "adopted" {
         schedules = {
           weekends = {
             cadence      = "DAILY"
+            enabled      = false
             weekdays     = ["SATURDAY", "SUNDAY"]
             start_hour   = 0
             start_minute = 0
@@ -467,9 +479,10 @@ resource "baseten_model" "test" {
 	})
 }
 
-// accFinishPromotion rolls forward any in-progress promotion into an environment
-// and waits for it to finish.
-func accFinishPromotion(t *testing.T, modelName, envName string) {
+// accWaitForPromotion waits for any in-progress promotion into an environment to
+// finish. It does not force it forward: a model's first promotion has no
+// workflow to signal, and forcing it fails the release.
+func accWaitForPromotion(t *testing.T, modelName, envName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), accPromotionTimeout)
@@ -480,7 +493,6 @@ func accFinishPromotion(t *testing.T, modelName, envName string) {
 		t.Fatalf("model %q not found", modelName)
 	}
 
-	signaled := false
 	for {
 		environment, err := accClient(t).API().GetModelsEnvironmentsEnvName(ctx, modelID, envName)
 		if err != nil {
@@ -492,13 +504,6 @@ func accFinishPromotion(t *testing.T, modelName, envName string) {
 		}
 		if promotion.ErrorMessage != nil {
 			t.Fatalf("promotion into %q failed: %s", envName, *promotion.ErrorMessage)
-		}
-		// Rolling forward is a signal, so the promotion finishes some time after.
-		if !signaled {
-			if _, err := accClient(t).API().PostModelsEnvironmentsForceRollForwardPromotion(ctx, modelID, envName); err != nil {
-				t.Fatalf("rolling forward the promotion into %q: %v", envName, err)
-			}
-			signaled = true
 		}
 		select {
 		case <-ctx.Done():

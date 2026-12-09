@@ -322,7 +322,7 @@ Optional:
 - `autoscaling` (Attributes) Autoscaling settings for the environment. Attributes left out keep their current values rather than resetting to Baseten's defaults.
 
 Written to the environment when the apply runs, except when the apply pushes into this environment through `push.environment`. Then it goes with the push: the new deployment starts with it, and the environment takes it when the promotion completes, not when `push.wait` returns. Until then a plan shows it as a change. (see [below for nested schema](#nestedatt--environments--autoscaling))
-- `autoscaling_schedules` (Attributes) Autoscaling schedules for the environment, which override `autoscaling` while active. Left out, the current schedules are kept. Once set, `schedules` is the complete set, and removing this block later stops managing schedules without deleting them.
+- `autoscaling_schedules` (Attributes) Autoscaling schedules for the environment, which override `autoscaling` while active. Left out, Terraform does not manage schedules: the current ones are kept and not read into state. Once set, `schedules` is the complete set, and removing this block later stops managing schedules without deleting them.
 
 Written to the environment when the apply runs, except when the apply pushes into this environment through `push.environment`. Then it goes with the push: the new deployment starts with it, and the environment takes it when the promotion completes, not when `push.wait` returns. Until then a plan shows it as a change. (see [below for nested schema](#nestedatt--environments--autoscaling_schedules))
 - `promotion` (Attributes) Promotion settings for the environment. Attributes left out keep their current values rather than resetting to Baseten's defaults.

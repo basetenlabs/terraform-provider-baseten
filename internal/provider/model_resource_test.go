@@ -192,7 +192,6 @@ func TestModelResourceCreatePatchesOnlyChangedSettings(t *testing.T) {
 		"PATCH /v1/models/model-1/environments/production": managementapi.UpdateAutoscalingSettingsResponse{
 			Status: managementapi.UpdateAutoscalingSettingsStatus_ACCEPTED,
 		},
-		"GET /v1/models/model-1/environments/production": testAPIEnvironment(t, "production", 3),
 	})
 
 	plan := tfsdk.Plan{Schema: modelSchema, Raw: testModelPlanValue(t, modelSchema, modelResourceModel{
@@ -252,7 +251,6 @@ func TestModelResourceCreateRequestBackpressure(t *testing.T) {
 		"PATCH /v1/models/model-1/environments/production": managementapi.UpdateAutoscalingSettingsResponse{
 			Status: managementapi.UpdateAutoscalingSettingsStatus_ACCEPTED,
 		},
-		"GET /v1/models/model-1/environments/production": testAPIEnvironment(t, "production", 1),
 	})
 
 	plan := tfsdk.Plan{Schema: modelSchema, Raw: testModelPlanValue(t, modelSchema, modelResourceModel{
@@ -1440,12 +1438,16 @@ func TestModelResourceReadKeepsScheduleSpelling(t *testing.T) {
 		},
 	}
 
+	// dev has schedules at Baseten that its configuration never set.
+	dev := testAPIEnvironment(t, "dev", 0)
+	dev.AutoscalingSchedules = production.AutoscalingSchedules
+
 	r, _, modelSchema := testModelResource(t, map[string]any{
 		"GET /v1/models/model-1": managementapi.Model{
 			Id: "model-1", Name: "whisper", TeamName: "Default Team", CreatedAt: testTimestamp(t),
 		},
 		"GET /v1/models/model-1/environments": managementapi.Environments{
-			Environments: []managementapi.Environment{production, testAPIEnvironment(t, "staging", 0)},
+			Environments: []managementapi.Environment{production, testAPIEnvironment(t, "staging", 0), dev},
 		},
 	})
 
@@ -1489,6 +1491,7 @@ func TestModelResourceReadKeepsScheduleSpelling(t *testing.T) {
 						Schedules: types.MapValueMust(modelAutoscalingScheduleObjectType(), map[string]attr.Value{}),
 					}),
 			},
+			"dev": {},
 		}),
 	})}
 
@@ -1534,6 +1537,11 @@ func TestModelResourceReadKeepsScheduleSpelling(t *testing.T) {
 	stagingSettings, _ := readSchedules("staging")
 	if stagingSettings.Schedules.IsNull() || len(stagingSettings.Schedules.Elements()) != 0 {
 		t.Errorf("got staging schedules %v, want the empty map kept", stagingSettings.Schedules)
+	}
+
+	// Schedules are not managed for an environment that never configured them.
+	if got := entries["dev"].AutoscalingSchedules; !got.IsNull() {
+		t.Errorf("got dev autoscaling_schedules %v, want null since the configuration never set them", got)
 	}
 }
 

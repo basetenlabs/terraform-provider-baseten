@@ -135,9 +135,7 @@ func TestModelResourceUpdatePushSettings(t *testing.T) {
 				"PATCH /v1/models/model-1/environments/staging": managementapi.UpdateAutoscalingSettingsResponse{
 					Status: managementapi.UpdateAutoscalingSettingsStatus_ACCEPTED,
 				},
-				"GET /v1/models/model-1/environments/production": production,
-				"GET /v1/models/model-1/environments/staging":    staging,
-				"POST /v1/prepare_model_upload":                  managementapi.PrepareModelUploadResponse{},
+				"POST /v1/prepare_model_upload": managementapi.PrepareModelUploadResponse{},
 				"POST " + pushRoute: managementapi.CreatedModelDeployment{
 					Model: model, Deployment: deployment,
 				},
@@ -257,6 +255,101 @@ func TestModelResourceUpdatePushSettings(t *testing.T) {
 				t.Errorf("got deployment_id %q, want the pushed deployment-2", got.DeploymentID.ValueString())
 			}
 		})
+	}
+}
+
+// A push that creates its environment and then fails its wait still created a
+// deployment, so state has to record it, or the next apply pushes the same source
+// again. The environment it created still gets its promotion settings.
+func TestModelResourceUpdatePushCreatesEnvironmentFailedWait(t *testing.T) {
+	dir := testModelDir(t, map[string]string{"config.yaml": "model_name: whisper\n"})
+	model := managementapi.Model{
+		Id: "model-1", Name: "whisper", TeamName: "Default Team", CreatedAt: testTimestamp(t),
+	}
+	failed := managementapi.Deployment{
+		Id: "deployment-2", ModelId: "model-1", CreatedAt: testTimestamp(t),
+		Status: managementapi.DeploymentStatus_BUILD_FAILED,
+	}
+	production := testAPIEnvironment(t, "production", 1)
+	staging := testAPIEnvironment(t, "staging", 0)
+
+	var fake *fakeAPI
+	pushRoute := "/v1/models/model-1/deployments"
+	r, apiFake, modelSchema := testModelResource(t, map[string]any{
+		"GET /v1/models/model-1/environments": func() any {
+			environments := []managementapi.Environment{production}
+			if len(fake.requestsTo("POST", pushRoute)) > 0 {
+				environments = append(environments, staging)
+			}
+			return managementapi.Environments{Environments: environments}
+		},
+		"PATCH /v1/models/model-1/environments/staging": managementapi.UpdateAutoscalingSettingsResponse{
+			Status: managementapi.UpdateAutoscalingSettingsStatus_ACCEPTED,
+		},
+		"POST /v1/prepare_model_upload":                   managementapi.PrepareModelUploadResponse{},
+		"POST " + pushRoute:                               managementapi.CreatedModelDeployment{Model: model, Deployment: failed},
+		"GET /v1/models/model-1/deployments/deployment-2": failed,
+	})
+	fake = apiFake
+
+	push := modelPushModel{
+		ConfigDir:   types.StringValue(dir),
+		SourceHash:  types.StringValue("hash-pushed"),
+		Environment: types.StringValue("staging"),
+		Wait:        types.BoolValue(true),
+	}
+	prior := modelResourceModel{
+		ID:                            types.StringValue("model-1"),
+		Name:                          types.StringValue("whisper"),
+		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
+		DeletionProtection:            types.BoolValue(true),
+		EnvironmentDeletionProtection: types.BoolValue(true),
+		DeploymentID:                  types.StringValue("deployment-1"),
+		Push:                          testModelPushObject(t, push),
+		Environments:                  testModelEnvironments(t, map[string]modelEnvironmentModel{}),
+	}
+	planned := prior
+	push.SourceHash = types.StringValue("hash-edited")
+	planned.Push = testModelPushObject(t, push)
+	planned.DeploymentID = types.StringUnknown()
+	planned.Environments = testModelEnvironments(t, map[string]modelEnvironmentModel{
+		"staging": testPushSettingsEnvironment(t, 2),
+	})
+
+	priorValue := testModelValue(t, modelSchema, prior)
+	resp := &fwresource.UpdateResponse{State: tfsdk.State{Schema: modelSchema, Raw: priorValue}}
+	r.Update(t.Context(), fwresource.UpdateRequest{
+		Plan:  tfsdk.Plan{Schema: modelSchema, Raw: testModelValue(t, modelSchema, planned)},
+		State: tfsdk.State{Schema: modelSchema, Raw: priorValue},
+	}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("got no error for a deployment that failed to build, want one")
+	}
+
+	var got modelResourceModel
+	if diags := resp.State.Get(t.Context(), &got); diags.HasError() {
+		t.Fatalf("reading resulting state: %v", diags)
+	}
+	if got.DeploymentID.ValueString() != "deployment-2" {
+		t.Errorf("got deployment_id %q, want the pushed deployment-2", got.DeploymentID.ValueString())
+	}
+	gotPush, _, diags := modelPushEntry(t.Context(), got.Push)
+	if diags.HasError() {
+		t.Fatalf("reading push from state: %v", diags)
+	}
+	if gotPush.SourceHash.ValueString() != "hash-edited" {
+		t.Errorf("got source_hash %q, want the pushed hash-edited, or the next apply pushes it again",
+			gotPush.SourceHash.ValueString())
+	}
+	if writes := testPushEnvironmentWrites(t, fake, "staging"); !reflect.DeepEqual(writes, [][]string{{"promotion_settings"}}) {
+		t.Errorf("got staging writes %v, want its promotion settings written after the push", writes)
+	}
+	entries, diags := modelEnvironmentEntries(t.Context(), got.Environments)
+	if diags.HasError() {
+		t.Fatalf("reading environments from state: %v", diags)
+	}
+	if _, ok := entries["staging"]; !ok {
+		t.Error("got no staging in state, want the environment the push created")
 	}
 }
 

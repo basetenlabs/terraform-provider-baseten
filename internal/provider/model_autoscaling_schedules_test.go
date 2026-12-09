@@ -89,6 +89,34 @@ func TestModelAutoscalingSchedulesUpdateTimezone(t *testing.T) {
 	}
 }
 
+// A block that leaves schedules out plans them unknown, which keeps the schedules
+// at Baseten rather than deleting every one of them.
+func TestModelAutoscalingSchedulesUpdateKeepsUnconfiguredSchedules(t *testing.T) {
+	timezone := "America/New_York"
+	current := &managementapi.EnvironmentAutoscalingSchedules{
+		Timezone: &timezone,
+		Schedules: []managementapi.EnvironmentAutoscalingSchedules_Schedules_Item{
+			testAPIDailySchedule(t, "schedule-nightly", "nightly", 2),
+		},
+	}
+	planned := testModelObject(t, modelAutoscalingSchedulesSchemaAttributes(), &modelAutoscalingSchedulesModel{
+		Timezone:  types.StringValue("Europe/Berlin"),
+		Schedules: types.MapUnknown(modelAutoscalingScheduleObjectType()),
+	})
+
+	update, diags := modelAutoscalingSchedulesUpdate(t.Context(), planned, current)
+	if diags.HasError() {
+		t.Fatalf("got diagnostics %v, want none", diags)
+	}
+	if update == nil || !update.Timezone.IsSet() {
+		t.Fatalf("got update %+v, want the timezone sent", update)
+	}
+	if update.Schedules != nil || update.DeleteSchedules != nil {
+		t.Errorf("got schedules %v and deletes %v, want the schedules left alone",
+			update.Schedules, update.DeleteSchedules)
+	}
+}
+
 func TestModelValidateAutoscalingSchedules(t *testing.T) {
 	missingMinute := testDailySchedule(t, 2)
 	missingMinute.StartMinute = types.Int64Null()
@@ -147,6 +175,22 @@ func TestModelValidateAutoscalingSchedules(t *testing.T) {
 				t.Errorf("got diagnostics %v, want one %q error", diags, tc.wantError)
 			}
 		})
+	}
+}
+
+// A schedule taken from another resource is unknown while planning, which has to
+// plan rather than fail to decode.
+func TestModelValidateAutoscalingSchedulesUnknownSchedule(t *testing.T) {
+	schedules := types.MapValueMust(modelAutoscalingScheduleObjectType(), map[string]attr.Value{
+		"computed": types.ObjectUnknown(modelAutoscalingScheduleObjectType().AttrTypes),
+	})
+	object := testModelObject(t, modelAutoscalingSchedulesSchemaAttributes(),
+		&modelAutoscalingSchedulesModel{Timezone: types.StringValue("UTC"), Schedules: schedules})
+
+	var diags diag.Diagnostics
+	modelValidateAutoscalingSchedules(t.Context(), "production", object, &diags)
+	if diags.HasError() {
+		t.Errorf("got diagnostics %v, want none", diags)
 	}
 }
 
