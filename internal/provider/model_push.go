@@ -50,17 +50,17 @@ const (
 // writes it, and a promotion is not what a push does, so acting on it would
 // surprise people in the more expensive direction.
 type modelPushModel struct {
-	ConfigDir                  types.String  `tfsdk:"config_dir"`
-	Config                     types.Dynamic `tfsdk:"config"`
-	SourceHash                 types.String  `tfsdk:"source_hash"`
-	Triggers                   types.Map     `tfsdk:"triggers"`
-	Environment                types.String  `tfsdk:"environment"`
-	DeploymentName             types.String  `tfsdk:"deployment_name"`
-	Labels                     types.Map     `tfsdk:"labels"`
-	Wait                       types.Bool    `tfsdk:"wait"`
-	DeployTimeoutMinutes       types.Int64   `tfsdk:"deploy_timeout_minutes"`
-	PreserveEnvInstanceType    types.Bool    `tfsdk:"preserve_env_instance_type"`
-	CreateEnvironmentIfMissing types.Bool    `tfsdk:"create_environment_if_missing"`
+	ConfigDir               types.String  `tfsdk:"config_dir"`
+	Config                  types.Dynamic `tfsdk:"config"`
+	SourceHash              types.String  `tfsdk:"source_hash"`
+	Triggers                types.Map     `tfsdk:"triggers"`
+	Environment             types.String  `tfsdk:"environment"`
+	DeploymentName          types.String  `tfsdk:"deployment_name"`
+	Labels                  types.Map     `tfsdk:"labels"`
+	Wait                    types.Bool    `tfsdk:"wait"`
+	DeployTimeoutMinutes    types.Int64   `tfsdk:"deploy_timeout_minutes"`
+	PreserveEnvInstanceType types.Bool    `tfsdk:"preserve_env_instance_type"`
+	PromotionOverride       types.Object  `tfsdk:"promotion_settings_override"`
 }
 
 func modelPushSchemaAttributes() map[string]schema.Attribute {
@@ -102,8 +102,13 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 			ElementType: types.StringType,
 		},
 		"environment": schema.StringAttribute{
-			MarkdownDescription: "Environment the next push deploys into. Pushing to an environment the model " +
-				"does not have yet fails unless `create_environment_if_missing` is true.\n\n" +
+			MarkdownDescription: "Environment the next push deploys into. A push to `production`, which every " +
+				"model has, or with this unset, always has an environment to land in. So does a push to an " +
+				"environment configured in `environments`: the push creates it when the model does not have " +
+				"it yet, which is what lets one apply create a model and push straight into a new " +
+				"environment. Any other environment must already exist on the model, or the push fails.\n\n" +
+				"When the environment is configured in `environments`, its settings go with the push and land " +
+				"when the promotion completes. Each setting there says how.\n\n" +
 				"Changing this does not push, and does not move the deployment already running. It applies to " +
 				"the next push, the same way `--environment` applies to `baseten model push`. To move what is " +
 				"deployed now, promote it outside Terraform.",
@@ -145,12 +150,13 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 				"Changing this does not push. It applies to the next push.",
 			Optional: true,
 		},
-		"create_environment_if_missing": schema.BoolAttribute{
-			MarkdownDescription: "Whether a push creates `environment` when the model does not have it yet. " +
-				"Defaults to false, so pushing to an environment that does not exist fails. Only meaningful " +
-				"for an environment other than production, which every model has.\n\n" +
+		"promotion_settings_override": schema.SingleNestedAttribute{
+			MarkdownDescription: "Promotion settings for the promotion a push into `environment` starts, " +
+				"instead of the environment's own. Only that one promotion uses them: the environment keeps its " +
+				"`promotion` settings. Requires `environment`.\n\n" +
 				"Changing this does not push. It applies to the next push.",
-			Optional: true,
+			Optional:   true,
+			Attributes: modelPromotionSchemaAttributes(false),
 		},
 	}
 }
@@ -177,12 +183,12 @@ func modelPushDeploys(planned, prior modelPushModel) bool {
 // carry them, so a plan never silently drops an edit.
 func modelPushDeferredChanges(planned, prior modelPushModel) []string {
 	changed := map[string]bool{
-		"create_environment_if_missing": !planned.CreateEnvironmentIfMissing.Equal(prior.CreateEnvironmentIfMissing),
-		"deploy_timeout_minutes":        !planned.DeployTimeoutMinutes.Equal(prior.DeployTimeoutMinutes),
-		"deployment_name":               !planned.DeploymentName.Equal(prior.DeploymentName),
-		"environment":                   !planned.Environment.Equal(prior.Environment),
-		"labels":                        !planned.Labels.Equal(prior.Labels),
-		"preserve_env_instance_type":    !planned.PreserveEnvInstanceType.Equal(prior.PreserveEnvInstanceType),
+		"deploy_timeout_minutes":      !planned.DeployTimeoutMinutes.Equal(prior.DeployTimeoutMinutes),
+		"deployment_name":             !planned.DeploymentName.Equal(prior.DeploymentName),
+		"environment":                 !planned.Environment.Equal(prior.Environment),
+		"labels":                      !planned.Labels.Equal(prior.Labels),
+		"preserve_env_instance_type":  !planned.PreserveEnvInstanceType.Equal(prior.PreserveEnvInstanceType),
+		"promotion_settings_override": !planned.PromotionOverride.Equal(prior.PromotionOverride),
 	}
 	deferred := make([]string, 0, len(changed))
 	for name, differs := range changed {
@@ -218,6 +224,31 @@ func modelPushCreatesEnvironment(push modelPushModel, environments types.Map) bo
 	// runs before Update reconciles environments.
 	_, configured := environments.Elements()[push.Environment.ValueString()]
 	return configured
+}
+
+// modelPushTargetName names the configured environment a push lands in, whose
+// settings go with the push, or is empty when the push lands in none of them.
+func modelPushTargetName(push modelPushModel, environments types.Map) string {
+	if !modelIsSet(push.Environment) || !modelPushCreatesEnvironment(push, environments) {
+		return ""
+	}
+	return push.Environment.ValueString()
+}
+
+// modelPushPromotionOverride converts promotion settings built for an environment
+// into the push's override, which the API types separately.
+func modelPushPromotionOverride(settings *managementapi.UpdateModelPromotionSettings) *managementapi.UpdatePromotionSettings {
+	if settings == nil {
+		return nil
+	}
+	return &managementapi.UpdatePromotionSettings{
+		PromotionCleanupStrategy: settings.PromotionCleanupStrategy,
+		RampUpDurationSeconds:    settings.RampUpDurationSeconds,
+		RampUpWhilePromoting:     settings.RampUpWhilePromoting,
+		RedeployOnPromotion:      settings.RedeployOnPromotion,
+		RollingDeploy:            settings.RollingDeploy,
+		RollingDeployConfig:      settings.RollingDeployConfig,
+	}
 }
 
 // modelPushResolveSource reads the configuration and prepares everything needed
@@ -298,7 +329,15 @@ func modelPushResolveSource(ctx context.Context, push modelPushModel, modelName 
 	source.options.DeploymentName = push.DeploymentName.ValueString()
 	source.options.EnvironmentName = push.Environment.ValueString()
 	source.options.PreserveEnvInstanceType = push.PreserveEnvInstanceType.ValueBool()
-	source.options.CreateEnvironmentIfMissing = push.CreateEnvironmentIfMissing.ValueBool()
+	if modelIsSet(push.PromotionOverride) {
+		override, overrideDiags := modelPromotionUpdate(ctx, push.PromotionOverride)
+		diags.Append(overrideDiags...)
+		if diags.HasError() {
+			source.Close()
+			return nil, diags
+		}
+		source.options.BasePayload.PromotionSettingsOverride = modelPushPromotionOverride(override)
+	}
 	if modelIsSet(push.DeployTimeoutMinutes) {
 		source.options.DeployTimeoutMinutes = int(push.DeployTimeoutMinutes.ValueInt64())
 	}

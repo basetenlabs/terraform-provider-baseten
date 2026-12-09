@@ -22,7 +22,8 @@ type fakeAPIRequest struct {
 // request, so resource logic can be exercised without a real workspace.
 type fakeAPI struct {
 	// responses is keyed by "METHOD /path". An unlisted route answers 404, which
-	// is what makes an unexpected call visible instead of silently passing.
+	// is what makes an unexpected call visible instead of silently passing. A
+	// func() any is called per request, for a response that changes over a test.
 	responses map[string]any
 	requests  []fakeAPIRequest
 }
@@ -48,6 +49,9 @@ func newFakeAPI(t *testing.T, responses map[string]any) (*fakeAPI, *client.Manag
 		if !ok {
 			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusNotFound)
 			return
+		}
+		if dynamic, ok := response.(func() any); ok {
+			response = dynamic()
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(response); err != nil {

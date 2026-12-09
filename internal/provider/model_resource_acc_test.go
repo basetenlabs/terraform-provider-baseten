@@ -58,7 +58,8 @@ func TestAccModelManaged(t *testing.T) {
 		Steps: []resource.TestStep{
 			// Create the model by pushing it, and read it back through the data
 			// source in the same configuration, which is also how anyone
-			// referencing a model they just deployed would write it.
+			// referencing a model they just deployed would write it. Production's
+			// settings go with the push and land when its promotion completes.
 			{
 				Config: fmt.Sprintf(`
 resource "baseten_model" "test" {
@@ -76,6 +77,23 @@ resource "baseten_model" "test" {
         min_replica = 0
         max_replica = 1
       }
+      autoscaling_schedules = {
+        timezone = "America/New_York"
+        schedules = {
+          weekday-mornings = {
+            cadence      = "DAILY"
+            weekdays     = ["MONDAY", "TUESDAY"]
+            start_hour   = 8
+            start_minute = 0
+            end_hour     = 9
+            end_minute   = 0
+            autoscaling = {
+              min_replica = 0
+              max_replica = 1
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -84,6 +102,15 @@ data "baseten_model" "test" {
   name = baseten_model.test.name
 }
 `, modelName, sourceDir),
+				// Runs after the apply and before the harness re-plans. Settings
+				// sent with a push land only when the promotion completes, which
+				// wait does not cover, so finish it here and the re-plan proves
+				// they landed. It also leaves later steps free to change settings,
+				// which Baseten rejects mid-roll.
+				Check: func(*terraform.State) error {
+					accFinishPromotion(t, modelName, "production")
+					return nil
+				},
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue("baseten_model.test",
 						tfjsonpath.New("id"), knownvalue.NotNull()),
@@ -105,12 +132,12 @@ data "baseten_model" "test" {
 				},
 			},
 
-			// Retune production and create staging. Settings must never deploy
-			// anything, which the deployment_id comparison pins.
+			// Retune production and create staging, both written directly since
+			// nothing pushes. Settings must never deploy anything, which the
+			// deployment_id comparison pins. Staging's schedule is written with an
+			// offset that Baseten reports back in UTC, so the harness re-plan
+			// proves the configured spelling survives a refresh.
 			{
-				// Promotions roll by default, and Baseten rejects autoscaling
-				// changes mid-roll, which is not what this step is about.
-				PreConfig: func() { accFinishPromotion(t, modelName, "production") },
 				Config: fmt.Sprintf(`
 resource "baseten_model" "test" {
   name = %[1]q
@@ -128,11 +155,42 @@ resource "baseten_model" "test" {
         max_replica      = 2
         scale_down_delay = 900
       }
+      autoscaling_schedules = {
+        timezone = "America/New_York"
+        schedules = {
+          weekday-mornings = {
+            cadence      = "DAILY"
+            weekdays     = ["MONDAY", "TUESDAY"]
+            start_hour   = 8
+            start_minute = 0
+            end_hour     = 9
+            end_minute   = 0
+            autoscaling = {
+              min_replica = 0
+              max_replica = 1
+            }
+          }
+        }
+      }
     }
     staging = {
       autoscaling = {
         min_replica = 0
         max_replica = 1
+      }
+      autoscaling_schedules = {
+        timezone = "America/New_York"
+        schedules = {
+          launch = {
+            cadence  = "ONE_TIME"
+            start_at = "2030-01-02T08:00:00-05:00"
+            end_at   = "2030-01-02T09:00:00-05:00"
+            autoscaling = {
+              min_replica = 0
+              max_replica = 1
+            }
+          }
+        }
       }
     }
   }
@@ -147,6 +205,11 @@ resource "baseten_model" "test" {
 						tfjsonpath.New("environments").AtMapKey("staging").
 							AtMapKey("autoscaling").AtMapKey("max_replica"),
 						knownvalue.Int64Exact(1)),
+					statecheck.ExpectKnownValue("baseten_model.test",
+						tfjsonpath.New("environments").AtMapKey("staging").
+							AtMapKey("autoscaling_schedules").AtMapKey("schedules").
+							AtMapKey("launch").AtMapKey("start_at"),
+						knownvalue.StringExact("2030-01-02T08:00:00-05:00")),
 					deploymentKept.AddStateValue("baseten_model.test", tfjsonpath.New("deployment_id")),
 				},
 			},
@@ -259,6 +322,23 @@ resource "baseten_model" "adopted" {
       autoscaling = {
         min_replica = 0
         max_replica = 1
+      }
+      autoscaling_schedules = {
+        timezone = "UTC"
+        schedules = {
+          weekends = {
+            cadence      = "DAILY"
+            weekdays     = ["SATURDAY", "SUNDAY"]
+            start_hour   = 0
+            start_minute = 0
+            end_hour     = 6
+            end_minute   = 0
+            autoscaling = {
+              min_replica = 0
+              max_replica = 1
+            }
+          }
+        }
       }
     }
   }

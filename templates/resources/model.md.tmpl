@@ -114,10 +114,17 @@ environments = {
 - Settings left out of an entry keep their current value. Baseten has no way to
   reset a setting to its default, so deleting a line does nothing and the plan
   warns when a value in state stops being configured.
-- Settings are written before the push in the same apply, so a rollout uses the
-  settings that apply asked for. The apply that creates the model is inverted,
-  since the model has to exist first, so a new model's first deployment always
-  rolls out on Baseten's defaults.
+- Settings are written to the environment directly when the apply makes them,
+  except in an environment the apply pushes into through `push.environment`.
+  There `autoscaling`, `request_backpressure` and `autoscaling_schedules` go with
+  the push: the new deployment starts with them, and the environment takes them
+  when the promotion completes, not when `wait` returns. Until then a plan shows
+  them as changes, and applying it may be rejected, since Baseten refuses most
+  setting changes mid-promotion. A promotion that fails never lands them, and
+  the next apply writes them directly. That environment's `promotion` settings
+  are written before the push so its promotion uses them, or, when the push
+  creates the environment or the model, sent as the push's
+  `promotion_settings_override` and written after.
 - A push into an environment named here creates it if the model does not have
   it yet, which is how the apply that creates a model can push straight into
   `staging`. Every model has production, so a push with `push.environment`
@@ -151,6 +158,11 @@ Without `wait`, an apply returns as soon as the deployment is created, so a
 build that fails later surfaces as drift on a later plan instead of as an apply
 error. A `timeouts` expiry stops the wait, not the deploy. Baseten keeps going
 and the next plan reads the result.
+
+`wait` covers the deployment, not the promotion that follows it, which can take
+much longer with a rolling deploy. Environment settings sent with the push land
+when that promotion completes, so they can still show as changes after a
+waited apply.
 
 ## Destroying
 

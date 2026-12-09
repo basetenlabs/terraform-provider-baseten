@@ -10,6 +10,8 @@ import (
 	"github.com/basetenlabs/baseten-go/client"
 	"github.com/basetenlabs/baseten-go/client/managementapi"
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-timetypes/timetypes"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -209,6 +211,12 @@ func (r *modelResource) ValidateConfig(ctx context.Context, req resource.Validat
 
 	validateModelIdentity(config.identity(), &resp.Diagnostics)
 
+	environments, diags := modelEnvironmentEntries(ctx, config.Environments)
+	resp.Diagnostics.Append(diags...)
+	for _, name := range modelSortedNames(environments) {
+		modelValidateAutoscalingSchedules(ctx, name, environments[name].AutoscalingSchedules, &resp.Diagnostics)
+	}
+
 	push, hasPush, diags := modelPushEntry(ctx, config.Push)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -319,6 +327,20 @@ func (r *modelResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanR
 						fmt.Sprintf("Setting no longer configured for environment %q", name),
 						"request_backpressure is no longer in the configuration, so the policy set at Baseten stays. "+
 							"Set request_backpressure = {} to clear it.",
+					)
+				}
+			}
+
+			// A configured autoscaling_schedules is the complete set, so only
+			// dropping the whole block leaves schedules in place.
+			if configEntry.AutoscalingSchedules.IsNull() && modelIsSet(stateEntry.AutoscalingSchedules) {
+				var stateSchedules modelAutoscalingSchedulesModel
+				resp.Diagnostics.Append(stateEntry.AutoscalingSchedules.As(ctx, &stateSchedules, modelObjectAsOptions)...)
+				if modelIsSet(stateSchedules.Schedules) && len(stateSchedules.Schedules.Elements()) > 0 {
+					resp.Diagnostics.AddWarning(
+						fmt.Sprintf("Setting no longer configured for environment %q", name),
+						"autoscaling_schedules is no longer in the configuration, so the schedules at Baseten stay. "+
+							"Set autoscaling_schedules = { schedules = {} } to delete them.",
 					)
 				}
 			}
@@ -532,15 +554,29 @@ func (r *modelResource) Create(ctx context.Context, req resource.CreateRequest, 
 	// creates a deployment. Leaving it unknown fails the apply.
 	plan.DeploymentID = types.StringNull()
 
+	pushTarget := ""
 	switch {
 	case !found && !hasPush:
 		resp.Diagnostics.Append(modelNotFoundError(plan))
 		return
 	case !found:
-		// The only way to create a model is to push one. The push also creates
-		// its target environment, if configured, at Baseten's defaults, so
-		// environment settings have to be applied after it rather than before.
-		result, pushDiags := r.pushModel(ctx, push, plan.Environments, "", teamID, plan.Name.ValueString())
+		// The only way to create a model is to push one, so the environment it
+		// lands in does not exist yet either. Its settings go with the push, all
+		// of them since there is nothing to differ from, and the reconcile below
+		// leaves them out. Every other environment is written after the push.
+		var target *modelPushTarget
+		pushTarget = modelPushTargetName(push, plan.Environments)
+		if pushTarget != "" {
+			entries, entriesDiags := modelEnvironmentEntries(ctx, plan.Environments)
+			resp.Diagnostics.Append(entriesDiags...)
+			changes, changesDiags := modelEnvironmentChangesFor(ctx, entries[pushTarget], nil)
+			resp.Diagnostics.Append(changesDiags...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			target = &modelPushTarget{changes: changes}
+		}
+		result, pushDiags := r.pushModel(ctx, push, plan.Environments, target, "", teamID, plan.Name.ValueString())
 		resp.Diagnostics.Append(pushDiags...)
 		if resp.Diagnostics.HasError() {
 			return
@@ -554,9 +590,11 @@ func (r *modelResource) Create(ctx context.Context, req resource.CreateRequest, 
 	// planned source hash as its starting point.
 	applyModelToModel(&plan, teamID, model)
 
-	// Nothing was managed before, so there is nothing to delete.
-	environments, diags := r.reconcileEnvironments(
-		ctx, model.Id, plan.Environments, types.MapNull(modelEnvironmentObjectType()), false)
+	// Nothing was managed before, so there is nothing to delete. The push target
+	// exists now, so this writes only its promotion settings, which the push sent
+	// as a one-off override, so later promotions use them too.
+	environments, _, diags := r.reconcileEnvironments(
+		ctx, model.Id, plan.Environments, types.MapNull(modelEnvironmentObjectType()), false, pushTarget)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -612,6 +650,64 @@ func (r *modelResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		}
 		entry, entryDiags := modelEnvironmentFromAPI(ctx, environment)
 		resp.Diagnostics.Append(entryDiags...)
+
+		// Keep the state's spelling where Baseten reports the same thing another
+		// way, or the plan would diff forever: no schedules read back as null
+		// rather than an empty map, and start_at/end_at read back in UTC.
+		stateSchedules := stateEnvironments[name].AutoscalingSchedules
+		if modelIsSet(stateSchedules) && modelIsSet(entry.AutoscalingSchedules) {
+			var stateSettings, readSettings modelAutoscalingSchedulesModel
+			resp.Diagnostics.Append(stateSchedules.As(ctx, &stateSettings, modelObjectAsOptions)...)
+			resp.Diagnostics.Append(entry.AutoscalingSchedules.As(ctx, &readSettings, modelObjectAsOptions)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			if readSettings.Schedules.IsNull() {
+				if modelIsSet(stateSettings.Schedules) && len(stateSettings.Schedules.Elements()) == 0 {
+					readSettings.Schedules = stateSettings.Schedules
+				}
+			} else if modelIsSet(stateSettings.Schedules) {
+				stateItems := map[string]modelAutoscalingScheduleModel{}
+				readItems := map[string]modelAutoscalingScheduleModel{}
+				resp.Diagnostics.Append(stateSettings.Schedules.ElementsAs(ctx, &stateItems, false)...)
+				resp.Diagnostics.Append(readSettings.Schedules.ElementsAs(ctx, &readItems, false)...)
+				if resp.Diagnostics.HasError() {
+					return
+				}
+				// Compared with time.Equal because timetypes' own semantic equality
+				// compares the offset too, so it would not match these.
+				for scheduleName, readItem := range readItems {
+					stateItem, ok := stateItems[scheduleName]
+					if !ok {
+						continue
+					}
+					for _, pair := range []struct{ state, read *timetypes.RFC3339 }{
+						{&stateItem.StartAt, &readItem.StartAt},
+						{&stateItem.EndAt, &readItem.EndAt},
+					} {
+						if !modelIsSet(*pair.state) || !modelIsSet(*pair.read) {
+							continue
+						}
+						stateTime, stateDiags := pair.state.ValueRFC3339Time()
+						readTime, readDiags := pair.read.ValueRFC3339Time()
+						if stateDiags.HasError() || readDiags.HasError() {
+							continue
+						}
+						if stateTime.Equal(readTime) {
+							*pair.read = *pair.state
+						}
+					}
+					readItems[scheduleName] = readItem
+				}
+				schedules, schedulesDiags := types.MapValueFrom(ctx, modelAutoscalingScheduleObjectType(), readItems)
+				resp.Diagnostics.Append(schedulesDiags...)
+				readSettings.Schedules = schedules
+			}
+			object, objectDiags := types.ObjectValueFrom(
+				ctx, attrTypesOf(modelAutoscalingSchedulesSchemaAttributes()), &readSettings)
+			resp.Diagnostics.Append(objectDiags...)
+			entry.AutoscalingSchedules = object
+		}
 		entries[name] = entry
 	}
 	if resp.Diagnostics.HasError() {
@@ -645,14 +741,27 @@ func (r *modelResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	defer cancel()
 
 	// Model identity and team force replacement, so they are already resolved.
-	// Environment settings go first so that a push landing in an environment
-	// rolls out under the settings this apply asked for.
-	environments, diags := r.reconcileEnvironments(
+	push, pushes, diags := r.updatePushDecision(ctx, &plan, state)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Environment settings go before the push, so the environment it lands in
+	// has its promotion settings in place when the push starts a promotion. The
+	// rest of that environment's settings go with the push.
+	pushTarget := ""
+	if pushes {
+		pushTarget = modelPushTargetName(push, plan.Environments)
+	}
+	plannedEnvironments := plan.Environments
+	environments, target, diags := r.reconcileEnvironments(
 		ctx,
 		state.ID.ValueString(),
-		plan.Environments,
+		plannedEnvironments,
 		state.Environments,
 		!plan.EnvironmentDeletionProtection.ValueBool(),
+		pushTarget,
 	)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -660,9 +769,15 @@ func (r *modelResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	}
 	plan.Environments = environments
 
-	pushed, pushDiags := r.updatePush(ctx, &plan, state)
+	if !pushes {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		return
+	}
+
+	result, pushDiags := r.pushModel(
+		ctx, push, plannedEnvironments, target, state.ID.ValueString(), "", state.Name.ValueString())
 	resp.Diagnostics.Append(pushDiags...)
-	if resp.Diagnostics.HasError() && !pushed {
+	if result == nil {
 		// A push that never reached Baseten records prior state plus the
 		// environment writes that did land, rather than the plan. Recording the
 		// plan would store the source hash of a push that never happened, and the
@@ -678,67 +793,76 @@ func (r *modelResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		_ = resp.Private.SetKey(ctx, modelPushHashesKey, nil)
 		return
 	}
+	// A result means Baseten created the deployment. Waiting for it to settle can
+	// still fail, by timing out or by the deployment failing to build, and neither
+	// un-pushes it: the deployment exists, and reporting otherwise would have the
+	// next apply push the same source again alongside it. So state records it
+	// either way.
+	plan.DeploymentID = types.StringValue(result.Deployment.Id)
 
-	// Either the update succeeded, or the deployment was created and only failed
-	// to come up. Both leave the pushed source deployed, so state records it and
-	// the next apply does not push it again.
+	// A push target that did not exist was created by the push, which sent its
+	// promotion settings only as a one-off override. Write them to it now so
+	// later promotions use them too, and read it into state.
+	if target != nil && !target.existed {
+		targetPlanned, mapDiags := types.MapValue(modelEnvironmentObjectType(),
+			map[string]attr.Value{pushTarget: plannedEnvironments.Elements()[pushTarget]})
+		resp.Diagnostics.Append(mapDiags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		created, _, createdDiags := r.reconcileEnvironments(
+			ctx, state.ID.ValueString(), targetPlanned, types.MapNull(modelEnvironmentObjectType()), false, pushTarget)
+		resp.Diagnostics.Append(createdDiags...)
+		if createdDiags.HasError() {
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+			return
+		}
+		merged := environments.Elements()
+		merged[pushTarget] = created.Elements()[pushTarget]
+		plan.Environments, mapDiags = types.MapValue(modelEnvironmentObjectType(), merged)
+		resp.Diagnostics.Append(mapDiags...)
+	}
+
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// updatePush pushes when something that deploys changed, which is the source's
-// identity or the explicit triggers. Everything else in `push` is an argument the
-// next push will use, so it lands in state and does nothing else.
-//
-// The reported bool is whether a deployment was created, which decides what a
-// failed update records. It is not the same as succeeding: a push that Baseten
-// accepted and then failed to bring up reports true along with the error.
-func (r *modelResource) updatePush(
+// updatePushDecision settles the plan's push and reports whether this apply
+// pushes, which is when something that deploys changed: the source's identity or
+// the explicit triggers. Everything else in `push` is an argument the next push
+// will use, so it lands in state and does nothing else.
+func (r *modelResource) updatePushDecision(
 	ctx context.Context,
 	plan *modelResourceModel,
 	state modelResourceModel,
-) (bool, diag.Diagnostics) {
+) (modelPushModel, bool, diag.Diagnostics) {
 	push, hasPush, diags := modelPushEntry(ctx, plan.Push)
 	if diags.HasError() {
-		return false, diags
+		return push, false, diags
 	}
 	statePush, hadPush, stateDiags := modelPushEntry(ctx, state.Push)
 	diags.Append(stateDiags...)
 	if diags.HasError() {
-		return false, diags
+		return push, false, diags
 	}
 
 	// Removing push stops managing the artifact. It is not a delete and not a
 	// final push, so the deployment already running is left alone.
 	if !hasPush {
 		plan.DeploymentID = types.StringNull()
-		return false, diags
+		return push, false, diags
 	}
 	push, settleDiags := r.settlePushSourceHash(ctx, plan, push)
 	diags.Append(settleDiags...)
 	if diags.HasError() {
-		return false, diags
+		return push, false, diags
 	}
 
 	// No prior hash means the model is being taken over, so record what the plan
 	// computed and leave whatever is deployed serving.
 	if !hadPush || !modelIsSet(statePush.SourceHash) {
-		return false, diags
+		return push, false, diags
 	}
-	if !modelPushDeploys(push, statePush) {
-		return false, diags
-	}
-
-	result, pushDiags := r.pushModel(ctx, push, plan.Environments, state.ID.ValueString(), "", state.Name.ValueString())
-	diags.Append(pushDiags...)
-	// A result means Baseten created the deployment. Waiting for it to settle can
-	// still fail, by timing out or by the deployment failing to build, and neither
-	// un-pushes it: the deployment exists, and reporting otherwise would have the
-	// next apply push the same source again alongside it.
-	if result == nil {
-		return false, diags
-	}
-	plan.DeploymentID = types.StringValue(result.Deployment.Id)
-	return true, diags
+	return push, modelPushDeploys(push, statePush), diags
 }
 
 // Delete forgets the model, which this resource never created. Environments are
@@ -833,13 +957,14 @@ func (r *modelResource) settlePushSourceHash(
 	return push, diags
 }
 
-// pushModel resolves the configured source and pushes it. modelID is empty to
-// create the model, in which case modelName has to be known, since a model
-// cannot be created without a name.
+// pushModel resolves the configured source and pushes it, carrying target's
+// settings when it is not nil. modelID is empty to create the model, in which case
+// modelName has to be known, since a model cannot be created without a name.
 func (r *modelResource) pushModel(
 	ctx context.Context,
 	push modelPushModel,
 	environments types.Map,
+	target *modelPushTarget,
 	modelID, teamID, modelName string,
 ) (*client.PushModelResult, diag.Diagnostics) {
 	var diags diag.Diagnostics
@@ -861,6 +986,16 @@ func (r *modelResource) pushModel(
 	defer source.Close()
 
 	source.options.CreateEnvironmentIfMissing = modelPushCreatesEnvironment(push, environments)
+	if target != nil {
+		source.options.BasePayload.AutoscalingSettings = target.changes.autoscaling
+		source.options.BasePayload.RequestBackpressureSettings = target.changes.requestBackpressure
+		source.options.BasePayload.AutoscalingScheduleSettings = target.changes.schedules
+		// The configured one-off override is for exactly this push, so it wins
+		// over the environment's own settings.
+		if source.options.BasePayload.PromotionSettingsOverride == nil {
+			source.options.BasePayload.PromotionSettingsOverride = modelPushPromotionOverride(target.changes.promotion)
+		}
+	}
 
 	result, pushDiags := source.Push(ctx, r.client, modelID, teamID, push.Wait.ValueBool())
 	diags.Append(pushDiags...)
@@ -888,77 +1023,144 @@ func modelNotFoundError(plan modelResourceModel) diag.Diagnostic {
 	)
 }
 
+// modelEnvironmentChanges is what an apply sends to one environment, each part nil
+// when it has nothing to send.
+type modelEnvironmentChanges struct {
+	autoscaling         *managementapi.UpdateAutoscalingSettings
+	promotion           *managementapi.UpdateModelPromotionSettings
+	requestBackpressure *managementapi.UpdateRequestBackpressureSettings
+	schedules           *managementapi.UpdateAutoscalingScheduleSettings
+}
+
+// modelEnvironmentChangesFor computes what to send an environment. An existing
+// environment is sent only what differs from what it reports now. environment is
+// nil for one that does not exist yet, which has nothing to differ from, so it
+// gets every planned value.
+func modelEnvironmentChangesFor(
+	ctx context.Context,
+	planned modelEnvironmentModel,
+	environment *managementapi.Environment,
+) (modelEnvironmentChanges, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	autoscalingChanges, promotionChanges := planned.Autoscaling, planned.Promotion
+	currentRequestBackpressure := types.ObjectNull(attrTypesOf(modelRequestBackpressureSchemaAttributes()))
+	var currentSchedules *managementapi.EnvironmentAutoscalingSchedules
+	if environment != nil {
+		current, currentDiags := modelEnvironmentFromAPI(ctx, environment)
+		diags.Append(currentDiags...)
+		var changedDiags diag.Diagnostics
+		autoscalingChanges, changedDiags = modelChangedSettings(ctx, planned.Autoscaling, current.Autoscaling)
+		diags.Append(changedDiags...)
+		promotionChanges, changedDiags = modelChangedSettings(ctx, planned.Promotion, current.Promotion)
+		diags.Append(changedDiags...)
+		currentRequestBackpressure = current.RequestBackpressure
+		currentSchedules = environment.AutoscalingSchedules
+	}
+	if diags.HasError() {
+		return modelEnvironmentChanges{}, diags
+	}
+
+	var changes modelEnvironmentChanges
+	var changeDiags diag.Diagnostics
+	changes.autoscaling, changeDiags = modelAutoscalingUpdate(ctx, autoscalingChanges)
+	diags.Append(changeDiags...)
+	changes.promotion, changeDiags = modelPromotionUpdate(ctx, promotionChanges)
+	diags.Append(changeDiags...)
+	changes.requestBackpressure, changeDiags = modelRequestBackpressureUpdate(
+		ctx, planned.RequestBackpressure, currentRequestBackpressure)
+	diags.Append(changeDiags...)
+	changes.schedules, changeDiags = modelAutoscalingSchedulesUpdate(ctx, planned.AutoscalingSchedules, currentSchedules)
+	diags.Append(changeDiags...)
+	return changes, diags
+}
+
+// modelPushTarget is what an apply sends with its push to the environment the push
+// lands in, instead of writing it to the environment directly.
+type modelPushTarget struct {
+	// existed is whether the environment existed before the push. One that did
+	// not is created by the push, so nothing was written to it yet.
+	existed bool
+
+	// changes holds what goes with the push. Its promotion is set only when the
+	// environment did not exist, to go as the push's promotion override, since an
+	// existing environment has its promotion settings PATCHed before the push.
+	changes modelEnvironmentChanges
+}
+
 // reconcileEnvironments upserts every configured environment and deletes the ones
 // dropped from the configuration, returning what to store in state.
+//
+// pushTarget names the environment this apply pushes into, or is empty. Its
+// autoscaling, backpressure and schedules go with the push rather than being
+// written here, and are returned for the caller to send. Its promotion settings
+// are written here if it exists, so the push's promotion uses them. If it does not
+// exist it is left to the push to create, and has no entry in the returned map.
 func (r *modelResource) reconcileEnvironments(
 	ctx context.Context,
 	modelID string,
 	planned, prior types.Map,
 	deleteRemoved bool,
-) (types.Map, diag.Diagnostics) {
+	pushTarget string,
+) (types.Map, *modelPushTarget, diag.Diagnostics) {
 	environmentType := modelEnvironmentObjectType()
 
 	plannedEntries, diags := modelEnvironmentEntries(ctx, planned)
 	if diags.HasError() {
-		return types.MapNull(environmentType), diags
+		return types.MapNull(environmentType), nil, diags
 	}
 	priorEntries, priorDiags := modelEnvironmentEntries(ctx, prior)
 	diags.Append(priorDiags...)
 	if diags.HasError() {
-		return types.MapNull(environmentType), diags
+		return types.MapNull(environmentType), nil, diags
 	}
 
 	existing, existingDiags := r.fetchEnvironments(ctx, modelID)
 	diags.Append(existingDiags...)
 	if diags.HasError() {
-		return types.MapNull(environmentType), diags
+		return types.MapNull(environmentType), nil, diags
 	}
 
+	var target *modelPushTarget
 	entries := make(map[string]modelEnvironmentModel, len(plannedEntries))
 	for _, name := range modelSortedNames(plannedEntries) {
 		plannedEntry := plannedEntries[name]
 		environment, found := existing[name]
 
-		// An existing environment is sent only what differs from what it reports
-		// now. A new one has nothing to differ from, so it gets every planned value.
-		autoscalingChanges, promotionChanges := plannedEntry.Autoscaling, plannedEntry.Promotion
-		currentRequestBackpressure := types.ObjectNull(attrTypesOf(modelRequestBackpressureSchemaAttributes()))
-		if found {
-			current, currentDiags := modelEnvironmentFromAPI(ctx, environment)
-			diags.Append(currentDiags...)
-			var changedDiags diag.Diagnostics
-			autoscalingChanges, changedDiags = modelChangedSettings(ctx, plannedEntry.Autoscaling, current.Autoscaling)
-			diags.Append(changedDiags...)
-			promotionChanges, changedDiags = modelChangedSettings(ctx, plannedEntry.Promotion, current.Promotion)
-			diags.Append(changedDiags...)
-			currentRequestBackpressure = current.RequestBackpressure
-		}
-		autoscaling, autoscalingDiags := modelAutoscalingUpdate(ctx, autoscalingChanges)
-		diags.Append(autoscalingDiags...)
-		promotion, promotionDiags := modelPromotionUpdate(ctx, promotionChanges)
-		diags.Append(promotionDiags...)
-		requestBackpressure, requestBackpressureDiags := modelRequestBackpressureUpdate(
-			ctx, plannedEntry.RequestBackpressure, currentRequestBackpressure)
-		diags.Append(requestBackpressureDiags...)
+		changes, changesDiags := modelEnvironmentChangesFor(ctx, plannedEntry, environment)
+		diags.Append(changesDiags...)
 		if diags.HasError() {
-			return types.MapNull(environmentType), diags
+			return types.MapNull(environmentType), nil, diags
 		}
 
-		switch {
-		case !found:
+		if name == pushTarget {
+			target = &modelPushTarget{existed: found, changes: changes}
+			if !found {
+				continue
+			}
+			target.changes.promotion = nil
+			changes = modelEnvironmentChanges{promotion: changes.promotion}
+		}
+
+		if !found {
 			created, err := r.client.API().PostModelsEnvironments(ctx, modelID, managementapi.CreateEnvironmentRequest{
 				Name:                        name,
-				AutoscalingSettings:         autoscaling,
-				PromotionSettings:           promotion,
-				RequestBackpressureSettings: requestBackpressure,
+				AutoscalingSettings:         changes.autoscaling,
+				PromotionSettings:           changes.promotion,
+				RequestBackpressureSettings: changes.requestBackpressure,
 			})
 			if err != nil {
 				diags.AddError(fmt.Sprintf("Unable to create Baseten environment %q", name), err.Error())
-				return types.MapNull(environmentType), diags
+				return types.MapNull(environmentType), nil, diags
 			}
 			environment = created
-		case autoscaling != nil || promotion != nil || requestBackpressure != nil:
-			if promotion != nil && environment.InProgressPromotion != nil {
+			// The create took everything but the schedules, which it does not
+			// accept, so only they are left for the PATCH below.
+			changes = modelEnvironmentChanges{schedules: changes.schedules}
+		}
+		if changes != (modelEnvironmentChanges{}) {
+			// The push into pushTarget starts its own promotion, which uses these
+			// settings, so only another environment's running promotion can miss them.
+			if changes.promotion != nil && environment.InProgressPromotion != nil && name != pushTarget {
 				diags.AddWarning(
 					fmt.Sprintf("Promotion in progress on environment %q", name),
 					"Promotion settings are being changed while a promotion is in flight, so the promotion "+
@@ -966,13 +1168,14 @@ func (r *modelResource) reconcileEnvironments(
 				)
 			}
 			response, err := r.client.API().PatchModelsEnvironments(ctx, modelID, name, managementapi.UpdateEnvironmentRequest{
-				AutoscalingSettings:         autoscaling,
-				PromotionSettings:           promotion,
-				RequestBackpressureSettings: requestBackpressure,
+				AutoscalingSettings:         changes.autoscaling,
+				AutoscalingScheduleSettings: changes.schedules,
+				PromotionSettings:           changes.promotion,
+				RequestBackpressureSettings: changes.requestBackpressure,
 			})
 			if err != nil {
 				diags.AddError(fmt.Sprintf("Unable to update Baseten environment %q", name), err.Error())
-				return types.MapNull(environmentType), diags
+				return types.MapNull(environmentType), nil, diags
 			}
 			if response.Status == managementapi.UpdateAutoscalingSettingsStatus_QUEUED {
 				diags.AddWarning(
@@ -985,7 +1188,7 @@ func (r *modelResource) reconcileEnvironments(
 			refreshed, err := r.client.API().GetModelsEnvironmentsEnvName(ctx, modelID, name)
 			if err != nil {
 				diags.AddError(fmt.Sprintf("Unable to read Baseten environment %q", name), err.Error())
-				return types.MapNull(environmentType), diags
+				return types.MapNull(environmentType), nil, diags
 			}
 			environment = refreshed
 		}
@@ -993,7 +1196,7 @@ func (r *modelResource) reconcileEnvironments(
 		fetchedEntry, fetchedDiags := modelEnvironmentFromAPI(ctx, environment)
 		diags.Append(fetchedDiags...)
 		if diags.HasError() {
-			return types.MapNull(environmentType), diags
+			return types.MapNull(environmentType), nil, diags
 		}
 
 		// The read-only attributes follow the same rule as the settings below: the
@@ -1015,12 +1218,16 @@ func (r *modelResource) reconcileEnvironments(
 		mergedRequestBackpressure, mergeDiags := modelMergeSettings(
 			ctx, plannedEntry.RequestBackpressure, fetchedEntry.RequestBackpressure)
 		diags.Append(mergeDiags...)
+		mergedSchedules, mergeDiags := modelMergeSettings(
+			ctx, plannedEntry.AutoscalingSchedules, fetchedEntry.AutoscalingSchedules)
+		diags.Append(mergeDiags...)
 		if diags.HasError() {
-			return types.MapNull(environmentType), diags
+			return types.MapNull(environmentType), nil, diags
 		}
 		fetchedEntry.Autoscaling = mergedAutoscaling
 		fetchedEntry.Promotion = mergedPromotion
 		fetchedEntry.RequestBackpressure = mergedRequestBackpressure
+		fetchedEntry.AutoscalingSchedules = mergedSchedules
 		entries[name] = fetchedEntry
 	}
 
@@ -1039,17 +1246,17 @@ func (r *modelResource) reconcileEnvironments(
 					continue
 				}
 				diags.AddError(fmt.Sprintf("Unable to delete Baseten environment %q", name), err.Error())
-				return types.MapNull(environmentType), diags
+				return types.MapNull(environmentType), nil, diags
 			}
 		}
 	}
 
 	if planned.IsNull() {
-		return types.MapNull(environmentType), diags
+		return types.MapNull(environmentType), target, diags
 	}
 	environments, environmentsDiags := types.MapValueFrom(ctx, environmentType, entries)
 	diags.Append(environmentsDiags...)
-	return environments, diags
+	return environments, target, diags
 }
 
 func (r *modelResource) fetchEnvironments(ctx context.Context, modelID string) (map[string]*managementapi.Environment, diag.Diagnostics) {

@@ -204,7 +204,7 @@ func modelAutoscalingScheduleFromAPI(
 ) (string, string, modelAutoscalingScheduleModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	schedule := modelAutoscalingScheduleModel{
-		Weekdays:    types.ListNull(types.StringType),
+		Weekdays:    types.SetNull(types.StringType),
 		StartHour:   types.Int64Null(),
 		StartMinute: types.Int64Null(),
 		EndHour:     types.Int64Null(),
@@ -242,9 +242,9 @@ func modelAutoscalingScheduleFromAPI(
 		for _, weekday := range recurring.Weekdays {
 			weekdays = append(weekdays, string(weekday))
 		}
-		weekdaysList, listDiags := types.ListValueFrom(ctx, types.StringType, weekdays)
-		diags.Append(listDiags...)
-		schedule.Weekdays = weekdaysList
+		weekdaysSet, setDiags := types.SetValueFrom(ctx, types.StringType, weekdays)
+		diags.Append(setDiags...)
+		schedule.Weekdays = weekdaysSet
 		schedule.StartHour = modelInt64PointerValue(recurring.StartHour)
 		schedule.StartMinute = types.Int64Value(int64(recurring.StartMinute))
 		schedule.EndHour = modelInt64PointerValue(recurring.EndHour)
@@ -321,6 +321,8 @@ func modelAutoscalingScheduleUpsert(
 		if diags.HasError() {
 			return item, diags
 		}
+		// Sets have no order, so sort to make the same set always encode the same way.
+		sort.Strings(weekdays)
 		upsertWeekdays := make([]managementapi.AutoscalingScheduleWeekday, 0, len(weekdays))
 		for _, weekday := range weekdays {
 			upsertWeekdays = append(upsertWeekdays, managementapi.AutoscalingScheduleWeekday(weekday))

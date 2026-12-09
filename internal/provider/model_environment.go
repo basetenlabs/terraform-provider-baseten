@@ -22,11 +22,12 @@ import (
 // objects stay as types.Object rather than Go structs because a newly added
 // entry plans them unknown, which a struct pointer cannot represent.
 type modelEnvironmentModel struct {
-	Autoscaling         types.Object `tfsdk:"autoscaling"`
-	Promotion           types.Object `tfsdk:"promotion"`
-	RequestBackpressure types.Object `tfsdk:"request_backpressure"`
-	CreatedAt           types.String `tfsdk:"created_at"`
-	InstanceTypeName    types.String `tfsdk:"instance_type_name"`
+	Autoscaling          types.Object `tfsdk:"autoscaling"`
+	AutoscalingSchedules types.Object `tfsdk:"autoscaling_schedules"`
+	Promotion            types.Object `tfsdk:"promotion"`
+	RequestBackpressure  types.Object `tfsdk:"request_backpressure"`
+	CreatedAt            types.String `tfsdk:"created_at"`
+	InstanceTypeName     types.String `tfsdk:"instance_type_name"`
 }
 
 // modelRequestBackpressureModel is exact once configured: Policy is Optional
@@ -67,25 +68,46 @@ type modelRollingDeployModel struct {
 	ReplicaOverheadPercent   types.Int64  `tfsdk:"replica_overhead_percent"`
 }
 
+// modelPushedSettingDescription ends the description of each environment setting
+// that goes with a push into the environment rather than being written to it.
+const modelPushedSettingDescription = "\n\nWritten to the environment when the apply runs, except when the " +
+	"apply pushes into this environment through `push.environment`. Then it goes with the push: the new " +
+	"deployment starts with it, and the environment takes it when the promotion completes, not when " +
+	"`push.wait` returns. Until then a plan shows it as a change."
+
 func modelEnvironmentSchemaAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"autoscaling": schema.SingleNestedAttribute{
 			MarkdownDescription: "Autoscaling settings for the environment. Attributes left out keep their " +
-				"current values rather than resetting to Baseten's defaults.",
+				"current values rather than resetting to Baseten's defaults." + modelPushedSettingDescription,
 			Optional:   true,
 			Computed:   true,
 			Attributes: modelAutoscalingSchemaAttributes(),
 		},
-		"promotion": schema.SingleNestedAttribute{
-			MarkdownDescription: "Promotion settings for the environment. Attributes left out keep their " +
-				"current values rather than resetting to Baseten's defaults.",
+		"autoscaling_schedules": schema.SingleNestedAttribute{
+			MarkdownDescription: "Autoscaling schedules for the environment, which override `autoscaling` " +
+				"while active. Left out, the current schedules are kept. Once set, `schedules` is the complete " +
+				"set, and removing this block later stops managing schedules without deleting them." +
+				modelPushedSettingDescription,
 			Optional:   true,
 			Computed:   true,
-			Attributes: modelPromotionSchemaAttributes(),
+			Attributes: modelAutoscalingSchedulesSchemaAttributes(),
+		},
+		"promotion": schema.SingleNestedAttribute{
+			MarkdownDescription: "Promotion settings for the environment. Attributes left out keep their " +
+				"current values rather than resetting to Baseten's defaults.\n\n" +
+				"Written to the environment when the apply runs. When the apply pushes into this environment " +
+				"through `push.environment`, they are written before the push so its promotion uses them. If " +
+				"the push creates the environment or the model, they go with the push as its " +
+				"`promotion_settings_override` instead, unless that is set, and are written after.",
+			Optional:   true,
+			Computed:   true,
+			Attributes: modelPromotionSchemaAttributes(true),
 		},
 		"request_backpressure": schema.SingleNestedAttribute{
 			MarkdownDescription: "Request backpressure settings for the environment. Left out, the current " +
-				"settings are kept. Once set, the block is exact: leaving out `policy` clears it.",
+				"settings are kept. Once set, the block is exact: leaving out `policy` clears it." +
+				modelPushedSettingDescription,
 			Optional:   true,
 			Computed:   true,
 			Attributes: modelRequestBackpressureSchemaAttributes(),
@@ -154,38 +176,40 @@ func modelAutoscalingSchemaAttributes() map[string]schema.Attribute {
 	}
 }
 
-func modelPromotionSchemaAttributes() map[string]schema.Attribute {
+// modelPromotionSchemaAttributes describes promotion settings. computed is true for
+// an environment's settings, which read back what the configuration left out, and
+// false for a one-off push override, which is only what was written.
+func modelPromotionSchemaAttributes(computed bool) map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"redeploy_on_promotion": schema.BoolAttribute{
 			MarkdownDescription: "Whether to deploy on all promotions. Enabling this flag allows model code " +
 				"to safely handle environment-specific logic. When a deployment is promoted, a new deployment " +
 				"is created with a copy of the image.",
 			Optional: true,
-			Computed: true,
+			Computed: computed,
 		},
 		"promotion_cleanup_strategy": schema.StringAttribute{
 			MarkdownDescription: "The cleanup strategy to use after a promotion completes. One of `KEEP`, " +
 				"`SCALE_TO_ZERO`, or `DEACTIVATE`.",
 			Optional: true,
-			Computed: true,
+			Computed: computed,
 		},
 		"ramp_up_while_promoting": schema.BoolAttribute{
 			MarkdownDescription: "Whether to ramp up traffic while promoting.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"ramp_up_duration_seconds": schema.Int64Attribute{
 			MarkdownDescription: "Duration of the ramp up, in seconds.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"rolling_deploy": schema.SingleNestedAttribute{
-			MarkdownDescription: "Rolling deploy orchestration for promotions to this environment. Setting " +
-				"any of the tuning attributes without `enabled = true` stores the values without turning " +
-				"rolling deploy on.",
+			MarkdownDescription: "Rolling deploy orchestration for the promotion. Setting any of the tuning " +
+				"attributes without `enabled = true` stores the values without turning rolling deploy on.",
 			Optional:   true,
-			Computed:   true,
-			Attributes: modelRollingDeploySchemaAttributes(),
+			Computed:   computed,
+			Attributes: modelRollingDeploySchemaAttributes(computed),
 		},
 	}
 }
@@ -200,38 +224,38 @@ func modelRequestBackpressureSchemaAttributes() map[string]schema.Attribute {
 	}
 }
 
-func modelRollingDeploySchemaAttributes() map[string]schema.Attribute {
+func modelRollingDeploySchemaAttributes(computed bool) map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"enabled": schema.BoolAttribute{
-			MarkdownDescription: "Whether the environment should rely on rolling deploy orchestration. " +
-				"Defaults to false at Baseten, so rolling deploy stays off until this is set.",
+			MarkdownDescription: "Whether to rely on rolling deploy orchestration. Defaults to false at " +
+				"Baseten, so rolling deploy stays off until this is set.",
 			Optional: true,
-			Computed: true,
+			Computed: computed,
 		},
 		"strategy": schema.StringAttribute{
 			MarkdownDescription: "The rolling deploy strategy to use for promotions. Currently `REPLICA`.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"max_surge_percent": schema.Int64Attribute{
 			MarkdownDescription: "The maximum surge percentage for rolling deploys.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"max_unavailable_percent": schema.Int64Attribute{
 			MarkdownDescription: "The maximum unavailable percentage for rolling deploys.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"stabilization_time_seconds": schema.Int64Attribute{
 			MarkdownDescription: "The stabilization time in seconds for rolling deploys.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"replica_overhead_percent": schema.Int64Attribute{
 			MarkdownDescription: "The replica overhead percentage for rolling deploys.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 	}
 }
@@ -276,7 +300,7 @@ func modelEnvironmentFromAPI(ctx context.Context, environment *managementapi.Env
 	})
 	diags.Append(autoscalingDiags...)
 
-	rollingDeployAttrTypes := attrTypesOf(modelRollingDeploySchemaAttributes())
+	rollingDeployAttrTypes := attrTypesOf(modelRollingDeploySchemaAttributes(true))
 	rollingDeploySettings := modelRollingDeployModel{Enabled: modelBoolPointerValue(environment.PromotionSettings.RollingDeploy)}
 	if config := environment.PromotionSettings.RollingDeployConfig; config != nil {
 		rollingDeploySettings.MaxSurgePercent = modelInt64PointerValue(config.MaxSurgePercent)
@@ -299,7 +323,7 @@ func modelEnvironmentFromAPI(ctx context.Context, environment *managementapi.Env
 	if strategy := environment.PromotionSettings.PromotionCleanupStrategy; strategy != nil {
 		promotionSettings.PromotionCleanupStrategy = types.StringValue(string(*strategy))
 	}
-	promotion, promotionDiags := types.ObjectValueFrom(ctx, attrTypesOf(modelPromotionSchemaAttributes()), &promotionSettings)
+	promotion, promotionDiags := types.ObjectValueFrom(ctx, attrTypesOf(modelPromotionSchemaAttributes(true)), &promotionSettings)
 	diags.Append(promotionDiags...)
 
 	requestBackpressureSettings := modelRequestBackpressureModel{Policy: types.StringNull()}
@@ -310,12 +334,16 @@ func modelEnvironmentFromAPI(ctx context.Context, environment *managementapi.Env
 		ctx, attrTypesOf(modelRequestBackpressureSchemaAttributes()), &requestBackpressureSettings)
 	diags.Append(requestBackpressureDiags...)
 
+	autoscalingSchedules, autoscalingSchedulesDiags := modelAutoscalingSchedulesFromAPI(ctx, environment.AutoscalingSchedules)
+	diags.Append(autoscalingSchedulesDiags...)
+
 	entry = modelEnvironmentModel{
-		Autoscaling:         autoscaling,
-		Promotion:           promotion,
-		RequestBackpressure: requestBackpressure,
-		CreatedAt:           types.StringValue(environment.CreatedAt.Format(time.RFC3339)),
-		InstanceTypeName:    types.StringValue(environment.InstanceType.Name),
+		Autoscaling:          autoscaling,
+		AutoscalingSchedules: autoscalingSchedules,
+		Promotion:            promotion,
+		RequestBackpressure:  requestBackpressure,
+		CreatedAt:            types.StringValue(environment.CreatedAt.Format(time.RFC3339)),
+		InstanceTypeName:     types.StringValue(environment.InstanceType.Name),
 	}
 	return entry, diags
 }

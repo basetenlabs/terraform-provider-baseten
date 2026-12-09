@@ -5,9 +5,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/basetenlabs/baseten-go/client/managementapi"
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-timetypes/timetypes"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -442,7 +444,7 @@ func TestModelResourceReconcileSkipsProductionDeletion(t *testing.T) {
 	})
 	planned := testModelEnvironments(t, map[string]modelEnvironmentModel{})
 
-	_, diags := r.reconcileEnvironments(t.Context(), "model-1", planned, prior, true)
+	_, _, diags := r.reconcileEnvironments(t.Context(), "model-1", planned, prior, true, "")
 	if diags.HasError() {
 		t.Fatalf("got diagnostics %v, want none", diags)
 	}
@@ -809,8 +811,8 @@ func TestModelResourceModifyPlanWarnings(t *testing.T) {
 				Autoscaling: testModelObject(t, modelAutoscalingSchemaAttributes(), &modelAutoscalingModel{
 					MinReplica: types.Int64Value(1),
 				}),
-				Promotion: testModelObject(t, modelPromotionSchemaAttributes(), &modelPromotionModel{
-					RollingDeploy: testModelObject(t, modelRollingDeploySchemaAttributes(), &modelRollingDeployModel{
+				Promotion: testModelObject(t, modelPromotionSchemaAttributes(true), &modelPromotionModel{
+					RollingDeploy: testModelObject(t, modelRollingDeploySchemaAttributes(true), &modelRollingDeployModel{
 						MaxSurgePercent: types.Int64Value(50),
 					}),
 				}),
@@ -1406,6 +1408,135 @@ func TestModelResourceReadForgetsDeletedModel(t *testing.T) {
 	}
 }
 
+// Baseten reports one-time schedule times in UTC, so a configured offset has to
+// survive a refresh while the instant is unchanged, or every plan would diff. A
+// moved instant is still drift. An empty schedules map reads back as null and
+// has to survive too.
+func TestModelResourceReadKeepsScheduleSpelling(t *testing.T) {
+	sameStart := time.Date(2027, 1, 2, 8, 4, 5, 0, time.UTC)
+	movedStart := time.Date(2027, 2, 1, 6, 0, 0, 0, time.UTC)
+	apiSchedule := func(id, name string, startAt time.Time) managementapi.EnvironmentAutoscalingSchedules_Schedules_Item {
+		var item managementapi.EnvironmentAutoscalingSchedules_Schedules_Item
+		if err := item.FromOneTimeAutoscalingSchedule(managementapi.OneTimeAutoscalingSchedule{
+			AutoscalingSettings: managementapi.AutoscalingScheduleSettings{MinReplica: 1, MaxReplica: 2},
+			Cadence:             modelOneTimeScheduleCadence,
+			Enabled:             true,
+			Id:                  id,
+			Name:                name,
+			StartAt:             startAt,
+			EndAt:               startAt.Add(2 * time.Hour),
+		}); err != nil {
+			t.Fatalf("building schedule: %v", err)
+		}
+		return item
+	}
+	timezone := "UTC"
+	production := testAPIEnvironment(t, "production", 1)
+	production.AutoscalingSchedules = &managementapi.EnvironmentAutoscalingSchedules{
+		Timezone: &timezone,
+		Schedules: []managementapi.EnvironmentAutoscalingSchedules_Schedules_Item{
+			apiSchedule("schedule-1", "launch", sameStart),
+			apiSchedule("schedule-2", "moved", movedStart),
+		},
+	}
+
+	r, _, modelSchema := testModelResource(t, map[string]any{
+		"GET /v1/models/model-1": managementapi.Model{
+			Id: "model-1", Name: "whisper", TeamName: "Default Team", CreatedAt: testTimestamp(t),
+		},
+		"GET /v1/models/model-1/environments": managementapi.Environments{
+			Environments: []managementapi.Environment{production, testAPIEnvironment(t, "staging", 0)},
+		},
+	})
+
+	stateSchedule := func(startAt, endAt string) modelAutoscalingScheduleModel {
+		return modelAutoscalingScheduleModel{
+			Cadence:  types.StringValue(modelOneTimeScheduleCadence),
+			Enabled:  types.BoolValue(true),
+			Weekdays: types.SetNull(types.StringType),
+			StartAt:  timetypes.NewRFC3339ValueMust(startAt),
+			EndAt:    timetypes.NewRFC3339ValueMust(endAt),
+			Autoscaling: testModelObject(t, modelScheduleAutoscalingSchemaAttributes(), &modelAutoscalingModel{
+				MinReplica: types.Int64Value(1),
+				MaxReplica: types.Int64Value(2),
+			}),
+		}
+	}
+	productionSchedules, diags := types.MapValueFrom(t.Context(), modelAutoscalingScheduleObjectType(),
+		map[string]modelAutoscalingScheduleModel{
+			"launch": stateSchedule("2027-01-02T03:04:05-05:00", "2027-01-02T05:04:05-05:00"),
+			"moved":  stateSchedule("2027-02-01T00:00:00-05:00", "2027-02-01T02:00:00-05:00"),
+		})
+	if diags.HasError() {
+		t.Fatalf("building schedules: %v", diags)
+	}
+
+	state := tfsdk.State{Schema: modelSchema, Raw: testModelValue(t, modelSchema, modelResourceModel{
+		ID:                            types.StringValue("model-1"),
+		Name:                          types.StringValue("whisper"),
+		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
+		DeletionProtection:            types.BoolValue(true),
+		EnvironmentDeletionProtection: types.BoolValue(true),
+		Environments: testModelEnvironments(t, map[string]modelEnvironmentModel{
+			"production": {
+				AutoscalingSchedules: testModelObject(t, modelAutoscalingSchedulesSchemaAttributes(),
+					&modelAutoscalingSchedulesModel{Timezone: types.StringValue("UTC"), Schedules: productionSchedules}),
+			},
+			"staging": {
+				AutoscalingSchedules: testModelObject(t, modelAutoscalingSchedulesSchemaAttributes(),
+					&modelAutoscalingSchedulesModel{
+						Timezone:  types.StringNull(),
+						Schedules: types.MapValueMust(modelAutoscalingScheduleObjectType(), map[string]attr.Value{}),
+					}),
+			},
+		}),
+	})}
+
+	resp := &fwresource.ReadResponse{State: state}
+	r.Read(t.Context(), fwresource.ReadRequest{State: state}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("got diagnostics %v, want none", resp.Diagnostics)
+	}
+
+	var read modelResourceModel
+	if diags := resp.State.Get(t.Context(), &read); diags.HasError() {
+		t.Fatalf("reading state: %v", diags)
+	}
+	entries, diags := modelEnvironmentEntries(t.Context(), read.Environments)
+	if diags.HasError() {
+		t.Fatalf("reading environments: %v", diags)
+	}
+	readSchedules := func(name string) (modelAutoscalingSchedulesModel, map[string]modelAutoscalingScheduleModel) {
+		var settings modelAutoscalingSchedulesModel
+		if diags := entries[name].AutoscalingSchedules.As(t.Context(), &settings, modelObjectAsOptions); diags.HasError() {
+			t.Fatalf("reading %s schedules: %v", name, diags)
+		}
+		items := map[string]modelAutoscalingScheduleModel{}
+		if modelIsSet(settings.Schedules) {
+			if diags := settings.Schedules.ElementsAs(t.Context(), &items, false); diags.HasError() {
+				t.Fatalf("reading %s schedule items: %v", name, diags)
+			}
+		}
+		return settings, items
+	}
+
+	_, productionItems := readSchedules("production")
+	if got, want := productionItems["launch"].StartAt.ValueString(), "2027-01-02T03:04:05-05:00"; got != want {
+		t.Errorf("got launch start_at %q, want the configured spelling %q", got, want)
+	}
+	if got, want := productionItems["launch"].EndAt.ValueString(), "2027-01-02T05:04:05-05:00"; got != want {
+		t.Errorf("got launch end_at %q, want the configured spelling %q", got, want)
+	}
+	if got, want := productionItems["moved"].StartAt.ValueString(), "2027-02-01T06:00:00Z"; got != want {
+		t.Errorf("got moved start_at %q, want Baseten's %q since the instant changed", got, want)
+	}
+
+	stagingSettings, _ := readSchedules("staging")
+	if stagingSettings.Schedules.IsNull() || len(stagingSettings.Schedules.Elements()) != 0 {
+		t.Errorf("got staging schedules %v, want the empty map kept", stagingSettings.Schedules)
+	}
+}
+
 func testModelResource(t *testing.T, responses map[string]any) (*modelResource, *fakeAPI, schema.Schema) {
 	t.Helper()
 
@@ -1529,8 +1660,11 @@ func testModelEnvironments(t *testing.T, entries map[string]modelEnvironmentMode
 		if len(entry.Autoscaling.AttributeTypes(t.Context())) == 0 {
 			entry.Autoscaling = types.ObjectNull(attrTypesOf(modelAutoscalingSchemaAttributes()))
 		}
+		if len(entry.AutoscalingSchedules.AttributeTypes(t.Context())) == 0 {
+			entry.AutoscalingSchedules = types.ObjectNull(attrTypesOf(modelAutoscalingSchedulesSchemaAttributes()))
+		}
 		if len(entry.Promotion.AttributeTypes(t.Context())) == 0 {
-			entry.Promotion = types.ObjectNull(attrTypesOf(modelPromotionSchemaAttributes()))
+			entry.Promotion = types.ObjectNull(attrTypesOf(modelPromotionSchemaAttributes(true)))
 		}
 		if len(entry.RequestBackpressure.AttributeTypes(t.Context())) == 0 {
 			entry.RequestBackpressure = types.ObjectNull(attrTypesOf(modelRequestBackpressureSchemaAttributes()))
