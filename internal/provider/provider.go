@@ -132,11 +132,14 @@ func (p *basetenProvider) Resources(ctx context.Context) []func() resource.Resou
 		newAPIKeyResource,
 		newModelResource,
 		newSecretResource,
+		newTeamResource,
+		newTeamUserResource,
 	}
 }
 
 func (p *basetenProvider) DataSources(ctx context.Context) []func() datasource.DataSource {
 	return []func() datasource.DataSource{
 		newModelDataSource,
+		newTeamDataSource,
 	}
 }

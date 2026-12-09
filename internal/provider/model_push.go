@@ -210,6 +210,16 @@ type modelPushSource struct {
 	removeSynthesizedDir func()
 }
 
+// modelPushCreatesEnvironment reports whether a push may create its target environment.
+func modelPushCreatesEnvironment(push modelPushModel, environments types.Map) bool {
+	// Configuring an environment already asks for it to exist, so a push into one
+	// may create it. That matters on create, where the push has to come first
+	// because it is what creates the model, and for the plan-time dry run, which
+	// runs before Update reconciles environments.
+	_, configured := environments.Elements()[push.Environment.ValueString()]
+	return configured
+}
+
 // modelPushResolveSource reads the configuration and prepares everything needed
 // to hash or push it. modelName fills in the configuration's model_name, and may
 // be empty when only the hash is wanted, since the hash never depends on it.

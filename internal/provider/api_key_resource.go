@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/basetenlabs/baseten-go/client"
 	"github.com/basetenlabs/baseten-go/client/managementapi"
+	"github.com/hashicorp/terraform-plugin-framework-timetypes/timetypes"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -43,20 +45,22 @@ type apiKeyResource struct {
 }
 
 type apiKeyResourceModel struct {
-	Type              types.String `tfsdk:"type"`
-	Name              types.String `tfsdk:"name"`
-	ModelIDs          types.Set    `tfsdk:"model_ids"`
-	TeamID            types.String `tfsdk:"team_id"`
-	TeamName          types.String `tfsdk:"team_name"`
-	RotateWhenChanged types.Map    `tfsdk:"rotate_when_changed"`
-	APIKey            types.String `tfsdk:"api_key"`
-	Prefix            types.String `tfsdk:"prefix"`
+	Type              types.String      `tfsdk:"type"`
+	Name              types.String      `tfsdk:"name"`
+	ModelIDs          types.Set         `tfsdk:"model_ids"`
+	TeamID            types.String      `tfsdk:"team_id"`
+	TeamName          types.String      `tfsdk:"team_name"`
+	ExpiresAt         timetypes.RFC3339 `tfsdk:"expires_at"`
+	RotateWhenChanged types.Map         `tfsdk:"rotate_when_changed"`
+	APIKey            types.String      `tfsdk:"api_key"`
+	Prefix            types.String      `tfsdk:"prefix"`
 }
 
 var (
 	_ resource.Resource                   = &apiKeyResource{}
 	_ resource.ResourceWithConfigure      = &apiKeyResource{}
 	_ resource.ResourceWithValidateConfig = &apiKeyResource{}
+	_ resource.ResourceWithModifyPlan     = &apiKeyResource{}
 	_ resource.ResourceWithImportState    = &apiKeyResource{}
 )
 
@@ -74,8 +78,8 @@ func (r *apiKeyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 			"Baseten returns a key's value once, when it is created, so `api_key` is stored in Terraform " +
 			"state. Treat the state as a secret.\n\n" +
 			"There is no endpoint for changing an existing key, so every attribute replaces the key when " +
-			"it changes. That is what makes rotation work: change `rotate_when_changed` and the next apply " +
-			"revokes the old key and mints a new one.\n\n" +
+			"it changes. That is what makes rotation work: change `expires_at` or `rotate_when_changed` and " +
+			"the next apply revokes the old key and mints a new one.\n\n" +
 			"Unlike `baseten_secret`, this resource has no `deletion_protection` attribute, because a guard " +
 			"on deletion would also block rotation: Terraform replaces a resource by destroying it and " +
 			"creating it again. Use `lifecycle { prevent_destroy = true }` to pin one key, accepting that " +
@@ -137,6 +141,20 @@ func (r *apiKeyResource) Schema(ctx context.Context, req resource.SchemaRequest,
 					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
+			"expires_at": schema.StringAttribute{
+				MarkdownDescription: "Expiration time of the API key, in RFC 3339 format. Must be in the future. " +
+					"Personal keys must expire within 90 days, or sooner if your organization sets a lower " +
+					"limit. Team and organization keys require an expiration within your organization's limit " +
+					"when one is set; otherwise they may omit it. Derive it from a `time_rotating` resource so " +
+					"the key is replaced before it expires: an expired key still exists, so nothing else " +
+					"replaces it, and the plan only warns. Changing this creates a new key and deletes the " +
+					"old one.",
+				CustomType: timetypes.RFC3339Type{},
+				Optional:   true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
 			"rotate_when_changed": schema.MapAttribute{
 				MarkdownDescription: "Arbitrary key/value pairs that replace the API key when they change, " +
 					"so a key can be rotated on an external condition such as a rotating timestamp. Pair it " +
@@ -185,6 +203,34 @@ func (r *apiKeyResource) ValidateConfig(ctx context.Context, req resource.Valida
 	}
 }
 
+// ModifyPlan warns about a key that has expired. Baseten still lists it, so the
+// plan would otherwise show nothing while the key no longer authenticates.
+func (r *apiKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state apiKeyResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !modelIsSet(state.ExpiresAt) || !plan.ExpiresAt.Equal(state.ExpiresAt) {
+		return
+	}
+	expiresAt, diags := state.ExpiresAt.ValueRFC3339Time()
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() || expiresAt.After(time.Now()) {
+		return
+	}
+	resp.Diagnostics.AddAttributeWarning(
+		path.Root("expires_at"),
+		"API key has expired",
+		fmt.Sprintf(
+			"The API key with prefix %q expired at %s and no longer authenticates. Move expires_at forward "+
+				"to replace it.",
+			state.Prefix.ValueString(), expiresAt.Format(time.RFC3339),
+		),
+	)
+}
+
 func (r *apiKeyResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	if req.ProviderData == nil {
 		return
@@ -227,6 +273,14 @@ func (r *apiKeyResource) Create(ctx context.Context, req resource.CreateRequest,
 			return
 		}
 		body.ModelIds = &modelIDs
+	}
+	if modelIsSet(plan.ExpiresAt) {
+		expiresAt, diags := plan.ExpiresAt.ValueRFC3339Time()
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		body.ExpiresAt = &expiresAt
 	}
 
 	var key *managementapi.APIKey
@@ -307,6 +361,19 @@ func (r *apiKeyResource) Read(ctx context.Context, req resource.ReadRequest, res
 		// disagree with it forever, replacing the key on every apply.
 		if !modelIDs.IsNull() || !apiKeyIsEmptySet(state.ModelIDs) {
 			state.ModelIDs = modelIDs
+		}
+		// An expired key is still listed, so it stays in state. Baseten reports the
+		// time in UTC, and the type's semantic equality compares offsets too, so the
+		// configured spelling is kept here whenever it names the same instant.
+		// Otherwise a time configured with another offset would read as changed and
+		// replace the key on every apply.
+		if key.ExpiresAt == nil {
+			state.ExpiresAt = timetypes.NewRFC3339Null()
+		} else {
+			stateExpiresAt, diags := state.ExpiresAt.ValueRFC3339Time()
+			if diags.HasError() || !stateExpiresAt.Equal(*key.ExpiresAt) {
+				state.ExpiresAt = timetypes.NewRFC3339TimeValue(*key.ExpiresAt)
+			}
 		}
 		// The team ID is not reported, so this is the only way an imported key
 		// learns which team owns it. team_id stays as it was, null for an import.

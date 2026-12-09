@@ -1,0 +1,28 @@
+---
+page_title: "{{.Name}} {{.Type}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+{{ .Description | trimspace }}
+
+See the [Teams](../guides/teams) guide for setting up a team and its users
+together.
+
+## Example Usage
+
+{{ tffile "examples/resources/baseten_team_user/resource.tf" }}
+
+## Importing
+
+A team role is imported by the team's ID and the user's ID or email:
+
+```shell
+terraform import baseten_team_user.alice <team_id>/<user_id>
+terraform import baseten_team_user.alice <team_id>/alice@example.com
+```
+
+{{ .SchemaMarkdown | trimspace }}

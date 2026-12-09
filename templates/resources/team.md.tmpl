@@ -1,0 +1,27 @@
+---
+page_title: "{{.Name}} {{.Type}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+{{ .Description | trimspace }}
+
+See the [Teams](../guides/teams) guide for adding users and scoping resources to
+a team.
+
+## Example Usage
+
+{{ tffile "examples/resources/baseten_team/resource.tf" }}
+
+## Importing
+
+A team is imported by its ID:
+
+```shell
+terraform import baseten_team.research <team_id>
+```
+
+{{ .SchemaMarkdown | trimspace }}
