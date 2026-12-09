@@ -358,6 +358,13 @@ func TestModelPushDeploys(t *testing.T) {
 			},
 			deploys: true,
 		},
+		// A deployment's region is fixed when it is created, so moving it takes a
+		// new deployment, the same as pushing again with --region.
+		{
+			name:    "RegionChanged",
+			mutate:  func(p *modelPushModel) { p.Region = types.StringValue("eu") },
+			deploys: true,
+		},
 		// Everything below is an argument for the next push, so none of it deploys.
 		{name: "EnvironmentChanged", mutate: func(p *modelPushModel) { p.Environment = types.StringValue("staging") }},
 		{name: "LabelsChanged", mutate: func(p *modelPushModel) {
