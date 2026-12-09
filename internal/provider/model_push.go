@@ -42,11 +42,11 @@ const (
 // modelPushModel describes a push and its arguments rather than desired state,
 // which is what lets the rule for when it runs fit in a sentence: a push happens
 // when the model source, Region or Triggers changes, and nothing else causes
-// one. Region is the exception among the arguments because a deployment's region
-// is fixed when it is created: the only way Baseten offers to move a model to
-// another region is to push it again there, which is what changing it does. Every other attribute is an argument the next push will use, the same way
-// the Baseten CLI's flags apply to the push being run rather than to the
-// deployment already serving.
+// one. Region pushes because a deployment's region is fixed when it is created,
+// so moving a model means pushing it again, as with the CLI's --region. Every
+// other attribute is an argument the next push will use, the same way the
+// Baseten CLI's flags apply to the push being run rather than to the deployment
+// already serving.
 //
 // Notably Environment does not push. Changing it reads as a promotion to whoever
 // writes it, and a promotion is not what a push does, so acting on it would
@@ -115,13 +115,9 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 			Optional: true,
 		},
 		"region": schema.StringAttribute{
-			MarkdownDescription: "Slug of the region to deploy the model in, the same value " +
-				"`baseten model push --region` takes. Leave unset to let Baseten choose. The " +
-				"`baseten_regions` data source, like `baseten org regions`, lists the slugs available to the " +
-				"organization or to a team.\n\n" +
-				"**Changing this pushes a new deployment** in the new region, because a deployment's region is " +
-				"fixed when it is created. As with any push, what happens to the deployment it replaces is up " +
-				"to the target environment's promotion cleanup strategy.",
+			MarkdownDescription: "Slug of the region to deploy the model in, as `baseten model push --region` " +
+				"takes. Leave unset to let Baseten choose. **Changing this pushes a new deployment**, since a " +
+				"deployment's region is fixed when it is created.",
 			Optional: true,
 		},
 		"wait": schema.BoolAttribute{

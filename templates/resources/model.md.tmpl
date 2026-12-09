@@ -67,11 +67,6 @@ push = {
     hf_token_rotated = "2026-08-01"
   }
 
-  # Pushes. A deployment's region is fixed when it is created, so moving the
-  # model is a new deployment, as with `baseten model push --region`. Read the
-  # slugs from the baseten_regions data source rather than hardcoding them.
-  region = "eu"
-
   # None of these push. They apply to the next push, the way a flag applies to
   # the push you are running rather than to the deployment already serving.
   environment            = "staging"

@@ -176,11 +176,6 @@ push = {
     hf_token_rotated = "2026-08-01"
   }
 
-  # Pushes. A deployment's region is fixed when it is created, so moving the
-  # model is a new deployment, as with `baseten model push --region`. Read the
-  # slugs from the baseten_regions data source rather than hardcoding them.
-  region = "eu"
-
   # None of these push. They apply to the next push, the way a flag applies to
   # the push you are running rather than to the deployment already serving.
   environment            = "staging"
@@ -306,7 +301,6 @@ apply it first. To stop managing something without deleting it, use
 
 - `created_at` (String) Time the model was created, in ISO 8601 format.
 - `deployment_id` (String) Unique identifier of the deployment Terraform last pushed. Null in adopted mode, and never reflects a deployment created outside Terraform.
-- `deployment_region` (String) Slug of the region the deployment Terraform last pushed was placed in, as Baseten reports it. Shows where Baseten put it when `push.region` is unset. Null in adopted mode, and when Baseten reports no region for the deployment.
 
 <a id="nestedatt--environments"></a>
 ### Nested Schema for `environments`
@@ -384,9 +378,7 @@ Changing this does not push, and does not relabel the deployment already running
 - `preserve_env_instance_type` (Boolean) Whether a push into `environment` keeps that environment's current instance type instead of the one in the configuration. Defaults to false.
 
 Changing this does not push. It applies to the next push.
-- `region` (String) Slug of the region to deploy the model in, the same value `baseten model push --region` takes. Leave unset to let Baseten choose. The `baseten_regions` data source, like `baseten org regions`, lists the slugs available to the organization or to a team.
-
-**Changing this pushes a new deployment** in the new region, because a deployment's region is fixed when it is created. As with any push, what happens to the deployment it replaces is up to the target environment's promotion cleanup strategy.
+- `region` (String) Slug of the region to deploy the model in, as `baseten model push --region` takes. Leave unset to let Baseten choose. **Changing this pushes a new deployment**, since a deployment's region is fixed when it is created.
 - `source_hash` (String) How the provider recognizes that the source changed. Left unset it is computed: from the files `config_dir` uploads, or from the canonical form of an inline `config`. Hashing a directory reads all of it on every plan, so set this to skip that on a large one, supplying any value that changes when the source does, such as a commit SHA.
 
 ~> This overrides *how the source is identified*; it is not a way to force a push. Taking it over means the source is no longer read, and removing it later resumes hashing, which pushes once. Use `triggers` to force a push.

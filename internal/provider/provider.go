@@ -140,7 +140,6 @@ func (p *basetenProvider) Resources(ctx context.Context) []func() resource.Resou
 func (p *basetenProvider) DataSources(ctx context.Context) []func() datasource.DataSource {
 	return []func() datasource.DataSource{
 		newModelDataSource,
-		newRegionsDataSource,
 		newTeamDataSource,
 	}
 }

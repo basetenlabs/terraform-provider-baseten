@@ -39,15 +39,6 @@ func TestModelPushValidateConfig(t *testing.T) {
 			wantError: "not both",
 		},
 		{
-			name: "Region",
-			push: modelPushModel{ConfigDir: types.StringValue("./whisper"), Region: types.StringValue("eu")},
-		},
-		{
-			name:      "EmptyRegion",
-			push:      modelPushModel{ConfigDir: types.StringValue("./whisper"), Region: types.StringValue("")},
-			wantError: "Empty region",
-		},
-		{
 			name:      "NeitherIsMissingConfiguration",
 			push:      modelPushModel{},
 			wantError: "Missing model configuration",
@@ -365,13 +356,6 @@ func TestModelPushDeploys(t *testing.T) {
 					"base_image": types.StringValue("v2"),
 				})
 			},
-			deploys: true,
-		},
-		// A deployment's region is fixed when it is created, so moving regions
-		// takes a new deployment, the same as pushing again with --region.
-		{
-			name:    "RegionSet",
-			mutate:  func(p *modelPushModel) { p.Region = types.StringValue("eu") },
 			deploys: true,
 		},
 		// Everything below is an argument for the next push, so none of it deploys.

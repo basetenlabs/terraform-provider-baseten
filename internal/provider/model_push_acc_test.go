@@ -26,11 +26,6 @@ import (
 // belongs to no environment. Nothing here manages environments either, so this
 // covers a model Terraform deploys to but does not organize.
 //
-// It also reads baseten_regions, checking only that the workspace lists one.
-// The push sets no region: a listed region is not always one this deployment
-// can be scheduled in, which depends on the workspace and its capacity, so
-// pushing into a specific region is covered by unit tests instead.
-//
 // The most valuable assertion is again the implicit one. Storing a dynamic
 // value verbatim is the requirement that makes inline config work at all, since
 // reconstructing it through Go maps turns an HCL tuple into a list and fails the
@@ -58,8 +53,6 @@ func TestAccModelInlineConfig(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config: fmt.Sprintf(`
-data "baseten_regions" "all" {}
-
 resource "baseten_model" "inline" {
   name                = %[1]q
   deletion_protection = false
@@ -92,8 +85,6 @@ resource "baseten_model" "inline" {
 						tfjsonpath.New("deployment_id"), knownvalue.NotNull()),
 					statecheck.ExpectKnownValue("baseten_model.inline",
 						tfjsonpath.New("push").AtMapKey("source_hash"), knownvalue.NotNull()),
-					statecheck.ExpectKnownValue("data.baseten_regions.all",
-						tfjsonpath.New("regions").AtSliceIndex(0).AtMapKey("slug"), knownvalue.NotNull()),
 					// Held exactly as written, including the number's type,
 					// which is where reconstructing it would go wrong.
 					statecheck.ExpectKnownValue("baseten_model.inline",

@@ -95,11 +95,8 @@ apply returns as soon as the deployment is created.
 
 ## What deploys
 
-A push happens when the source changes, when `push.region` changes, or when a
-`push.triggers` entry changes. A deployment's region is fixed when it is created,
-so moving the model to another region takes a new deployment, the same as
-running `baseten model push --region` again. The `baseten_regions` data source
-lists the region slugs available, like `baseten org regions`. Everything else in `push` is an argument the next push will use, so editing
+A push happens when the source changes, or when a `push.triggers` entry changes.
+Everything else in `push` is an argument the next push will use, so editing
 `labels` or `deployment_name` deploys nothing. The plan says which it is and
 names the files that changed. See
 [What causes a push](../resources/model#what-causes-a-push).
@@ -160,9 +157,7 @@ older code, and it corrects itself on the next edit but silently.
 
 1. Check out the commit you last pushed.
 1. Write the resource with `push`, pointing `config_dir` at the directory you
-   run `baseten model push` from. If you push with `--region`, set the same slug
-   in `push.region`. Taking over records it without pushing, so a mismatch goes
-   unnoticed until the next push, which lands where the configuration says.
+   run `baseten model push` from.
 1. `terraform plan`. It should report taking over, not pushing. Anything else
    means the directory does not match what is deployed.
 1. `terraform apply`.
