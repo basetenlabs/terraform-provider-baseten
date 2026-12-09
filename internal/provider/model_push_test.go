@@ -358,15 +358,9 @@ func TestModelPushDeploys(t *testing.T) {
 			},
 			deploys: true,
 		},
-		// A deployment's region is fixed when it is created, so moving it takes a
-		// new deployment, the same as pushing again with --region.
-		{
-			name:    "RegionChanged",
-			mutate:  func(p *modelPushModel) { p.Region = types.StringValue("eu") },
-			deploys: true,
-		},
 		// Everything below is an argument for the next push, so none of it deploys.
 		{name: "EnvironmentChanged", mutate: func(p *modelPushModel) { p.Environment = types.StringValue("staging") }},
+		{name: "RegionChanged", mutate: func(p *modelPushModel) { p.Region = types.StringValue("eu") }},
 		{name: "LabelsChanged", mutate: func(p *modelPushModel) {
 			p.Labels = types.MapValueMust(types.StringType, map[string]attr.Value{
 				"team": types.StringValue("ml"),
@@ -407,10 +401,11 @@ func TestModelPushDeferredChanges(t *testing.T) {
 		Environment:    types.StringValue("staging"),
 		DeploymentName: types.StringValue("v2"),
 		Labels:         types.MapNull(types.StringType),
+		Region:         types.StringValue("eu"),
 	}
 
 	got := modelPushDeferredChanges(planned, prior)
-	want := []string{"deployment_name", "environment"}
+	want := []string{"deployment_name", "environment", "region"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("got deferred %v, want %v", got, want)
 	}

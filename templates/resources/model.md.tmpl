@@ -52,8 +52,8 @@ carry model code, and comments in it are not preserved.
 Managed mode only. An adopted model has no `push` block, so Terraform never
 deploys to it and nothing in this section applies.
 
-A push happens when the source changes, when `region` changes, or when a
-`triggers` entry changes. Nothing else in `push` deploys anything.
+A push happens when the source changes, or when a `triggers` entry changes.
+Nothing else in `push` deploys anything.
 
 ```terraform
 push = {

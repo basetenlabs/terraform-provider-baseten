@@ -41,12 +41,10 @@ const (
 
 // modelPushModel describes a push and its arguments rather than desired state,
 // which is what lets the rule for when it runs fit in a sentence: a push happens
-// when the model source, Region or Triggers changes, and nothing else causes
-// one. Region pushes because a deployment's region is fixed when it is created,
-// so moving a model means pushing it again, as with the CLI's --region. Every
-// other attribute is an argument the next push will use, the same way the
-// Baseten CLI's flags apply to the push being run rather than to the deployment
-// already serving.
+// when the model source changes or when Triggers changes, and nothing else causes
+// one. Every other attribute is an argument the next push will use, the same way
+// the Baseten CLI's flags apply to the push being run rather than to the
+// deployment already serving.
 //
 // Notably Environment does not push. Changing it reads as a promotion to whoever
 // writes it, and a promotion is not what a push does, so acting on it would
@@ -115,9 +113,10 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 			Optional: true,
 		},
 		"region": schema.StringAttribute{
-			MarkdownDescription: "Slug of the region to deploy the model in, as `baseten model push --region` " +
-				"takes. Leave unset to let Baseten choose. **Changing this pushes a new deployment**, since a " +
-				"deployment's region is fixed when it is created.",
+			MarkdownDescription: "Slug of the region the next push deploys into, as `baseten model push " +
+				"--region` takes. Leave unset to let Baseten choose.\n\n" +
+				"Changing this does not push, and does not move the deployment already running. It applies to " +
+				"the next push.",
 			Optional: true,
 		},
 		"wait": schema.BoolAttribute{
@@ -168,30 +167,13 @@ func modelPushPath(attribute string) path.Path {
 }
 
 // modelPushDeploys reports whether the difference between two pushes deploys
-// anything. Only the source's identity, the region and the explicit triggers do.
+// anything. Only the source's identity and the explicit triggers do.
 //
 // planned.SourceHash has to be settled first: an unknown hash compares unequal to
 // everything, which pushes, and that is the safe answer but not a decision this
 // should make by accident.
 func modelPushDeploys(planned, prior modelPushModel) bool {
-	return !planned.SourceHash.Equal(prior.SourceHash) ||
-		!planned.Region.Equal(prior.Region) ||
-		!planned.Triggers.Equal(prior.Triggers)
-}
-
-// modelPushRegionChange describes a change of region for the plan, or returns
-// an empty string when the region did not change.
-func modelPushRegionChange(planned, prior modelPushModel) string {
-	if planned.Region.Equal(prior.Region) {
-		return ""
-	}
-	describe := func(region types.String) string {
-		if !modelIsSet(region) {
-			return "a region Baseten chooses"
-		}
-		return fmt.Sprintf("%q", region.ValueString())
-	}
-	return fmt.Sprintf("region changes from %s to %s", describe(prior.Region), describe(planned.Region))
+	return !planned.SourceHash.Equal(prior.SourceHash) || !planned.Triggers.Equal(prior.Triggers)
 }
 
 // modelPushDeferredChanges names the arguments that changed without a push to
@@ -203,6 +185,7 @@ func modelPushDeferredChanges(planned, prior modelPushModel) []string {
 		"environment":                !planned.Environment.Equal(prior.Environment),
 		"labels":                     !planned.Labels.Equal(prior.Labels),
 		"preserve_env_instance_type": !planned.PreserveEnvInstanceType.Equal(prior.PreserveEnvInstanceType),
+		"region":                     !planned.Region.Equal(prior.Region),
 	}
 	deferred := make([]string, 0, len(changed))
 	for name, differs := range changed {

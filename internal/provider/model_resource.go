@@ -435,16 +435,9 @@ func (r *modelResource) modifyPushPlan(ctx context.Context, req resource.ModifyP
 		)
 
 	case modelPushDeploys(plannedPush, statePush):
-		reasons := make([]string, 0, 2)
-		if changeSummary != "" {
-			reasons = append(reasons, changeSummary)
-		}
-		if regionChange := modelPushRegionChange(plannedPush, statePush); regionChange != "" {
-			reasons = append(reasons, regionChange)
-		}
 		detail := "Applying this pushes a new deployment."
-		if len(reasons) > 0 {
-			detail = fmt.Sprintf("Applying this pushes a new deployment: %s.", strings.Join(reasons, "; "))
+		if changeSummary != "" {
+			detail = fmt.Sprintf("Applying this pushes a new deployment: %s.", changeSummary)
 		}
 		resp.Diagnostics.AddAttributeWarning(path.Root("push"), "A new deployment will be pushed", detail)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("deployment_id"), types.StringUnknown())...)
@@ -679,8 +672,8 @@ func (r *modelResource) Update(ctx context.Context, req resource.UpdateRequest, 
 }
 
 // updatePush pushes when something that deploys changed, which is the source's
-// identity, the region or the explicit triggers. Everything else in `push` is an
-// argument the next push will use, so it lands in state and does nothing else.
+// identity or the explicit triggers. Everything else in `push` is an argument the
+// next push will use, so it lands in state and does nothing else.
 //
 // The reported bool is whether a deployment was created, which decides what a
 // failed update records. It is not the same as succeeding: a push that Baseten
