@@ -378,6 +378,9 @@ Changing this does not push, and does not relabel the deployment already running
 - `preserve_env_instance_type` (Boolean) Whether a push into `environment` keeps that environment's current instance type instead of the one in the configuration. Defaults to false.
 
 Changing this does not push. It applies to the next push.
+- `region` (String) Slug of the region the next push deploys into, as `baseten model push --region` takes. Leave unset to let Baseten choose.
+
+Changing this does not push, and does not move the deployment already running. It applies to the next push.
 - `source_hash` (String) How the provider recognizes that the source changed. Left unset it is computed: from the files `config_dir` uploads, or from the canonical form of an inline `config`. Hashing a directory reads all of it on every plan, so set this to skip that on a large one, supplying any value that changes when the source does, such as a commit SHA.
 
 ~> This overrides *how the source is identified*; it is not a way to force a push. Taking it over means the source is no longer read, and removing it later resumes hashing, which pushes once. Use `triggers` to force a push.

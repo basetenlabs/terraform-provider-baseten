@@ -55,6 +55,7 @@ type modelPushModel struct {
 	SourceHash              types.String  `tfsdk:"source_hash"`
 	Triggers                types.Map     `tfsdk:"triggers"`
 	Environment             types.String  `tfsdk:"environment"`
+	Region                  types.String  `tfsdk:"region"`
 	DeploymentName          types.String  `tfsdk:"deployment_name"`
 	Labels                  types.Map     `tfsdk:"labels"`
 	Wait                    types.Bool    `tfsdk:"wait"`
@@ -109,6 +110,13 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 				"Changing this does not push, and does not move the deployment already running. It applies to " +
 				"the next push, the same way `--environment` applies to `baseten model push`. To move what is " +
 				"deployed now, promote it outside Terraform.",
+			Optional: true,
+		},
+		"region": schema.StringAttribute{
+			MarkdownDescription: "Slug of the region the next push deploys into, as `baseten model push " +
+				"--region` takes. Leave unset to let Baseten choose.\n\n" +
+				"Changing this does not push, and does not move the deployment already running. It applies to " +
+				"the next push.",
 			Optional: true,
 		},
 		"wait": schema.BoolAttribute{
@@ -177,6 +185,7 @@ func modelPushDeferredChanges(planned, prior modelPushModel) []string {
 		"environment":                !planned.Environment.Equal(prior.Environment),
 		"labels":                     !planned.Labels.Equal(prior.Labels),
 		"preserve_env_instance_type": !planned.PreserveEnvInstanceType.Equal(prior.PreserveEnvInstanceType),
+		"region":                     !planned.Region.Equal(prior.Region),
 	}
 	deferred := make([]string, 0, len(changed))
 	for name, differs := range changed {
@@ -291,6 +300,7 @@ func modelPushResolveSource(ctx context.Context, push modelPushModel, modelName 
 
 	source.options.DeploymentName = push.DeploymentName.ValueString()
 	source.options.EnvironmentName = push.Environment.ValueString()
+	source.options.Region = push.Region.ValueString()
 	source.options.PreserveEnvInstanceType = push.PreserveEnvInstanceType.ValueBool()
 	if modelIsSet(push.DeployTimeoutMinutes) {
 		source.options.DeployTimeoutMinutes = int(push.DeployTimeoutMinutes.ValueInt64())
