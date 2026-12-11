@@ -619,6 +619,9 @@ func testModelPushObject(t *testing.T, push modelPushModel) types.Object {
 	if push.Labels.ElementType(t.Context()) == nil {
 		push.Labels = types.MapNull(types.StringType)
 	}
+	if len(push.PromotionOverride.AttributeTypes(t.Context())) == 0 {
+		push.PromotionOverride = types.ObjectNull(attrTypesOf(modelPromotionSchemaAttributes(false)))
+	}
 	object, diags := types.ObjectValueFrom(t.Context(), modelPushObjectType().AttrTypes, &push)
 	if diags.HasError() {
 		t.Fatalf("building push object: %v", diags)

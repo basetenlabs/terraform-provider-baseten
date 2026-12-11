@@ -31,6 +31,14 @@ func TestAccModelManaged(t *testing.T) {
 	modelName := "tf-acc-" + accRandomSuffix(t)
 	sourceDir := writeAccModelSource(t, modelName)
 
+	// Baseten requires a one-time schedule to start in the future and end within
+	// 90 days, and reports it back in UTC, so staging's is written with an offset
+	// to prove the configured spelling survives a refresh.
+	launchZone := time.FixedZone("", -5*60*60)
+	launchStart := time.Now().In(launchZone).Truncate(time.Hour).Add(30 * 24 * time.Hour)
+	launchStartAt := launchStart.Format(time.RFC3339)
+	launchEndAt := launchStart.Add(time.Hour).Format(time.RFC3339)
+
 	// Registered before the first apply, so a run that dies mid-push still
 	// tears down, and because the destroy this test ends on deliberately leaves
 	// the model in place.
@@ -58,7 +66,8 @@ func TestAccModelManaged(t *testing.T) {
 		Steps: []resource.TestStep{
 			// Create the model by pushing it, and read it back through the data
 			// source in the same configuration, which is also how anyone
-			// referencing a model they just deployed would write it.
+			// referencing a model they just deployed would write it. Production's
+			// settings go with the push and land when its promotion completes.
 			{
 				Config: fmt.Sprintf(`
 resource "baseten_model" "test" {
@@ -76,6 +85,24 @@ resource "baseten_model" "test" {
         min_replica = 0
         max_replica = 1
       }
+      autoscaling_schedules = {
+        timezone = "America/New_York"
+        schedules = {
+          weekday-mornings = {
+            cadence      = "DAILY"
+            enabled      = false
+            weekdays     = ["MONDAY", "TUESDAY"]
+            start_hour   = 8
+            start_minute = 0
+            end_hour     = 9
+            end_minute   = 0
+            autoscaling = {
+              min_replica = 0
+              max_replica = 1
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -84,6 +111,15 @@ data "baseten_model" "test" {
   name = baseten_model.test.name
 }
 `, modelName, sourceDir),
+				// Runs after the apply and before the harness re-plans. Settings
+				// sent with a push land only when the promotion completes, which
+				// wait does not cover, so wait for it here and the re-plan proves
+				// they landed. It also leaves later steps free to change settings,
+				// which Baseten rejects mid-roll.
+				Check: func(*terraform.State) error {
+					accWaitForPromotion(t, modelName, "production")
+					return nil
+				},
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue("baseten_model.test",
 						tfjsonpath.New("id"), knownvalue.NotNull()),
@@ -105,12 +141,12 @@ data "baseten_model" "test" {
 				},
 			},
 
-			// Retune production and create staging. Settings must never deploy
-			// anything, which the deployment_id comparison pins.
+			// Retune production and create staging, both written directly since
+			// nothing pushes. Settings must never deploy anything, which the
+			// deployment_id comparison pins. Staging's schedule is written with an
+			// offset that Baseten reports back in UTC, so the harness re-plan
+			// proves the configured spelling survives a refresh.
 			{
-				// Promotions roll by default, and Baseten rejects autoscaling
-				// changes mid-roll, which is not what this step is about.
-				PreConfig: func() { accFinishPromotion(t, modelName, "production") },
 				Config: fmt.Sprintf(`
 resource "baseten_model" "test" {
   name = %[1]q
@@ -128,16 +164,49 @@ resource "baseten_model" "test" {
         max_replica      = 2
         scale_down_delay = 900
       }
+      autoscaling_schedules = {
+        timezone = "America/New_York"
+        schedules = {
+          weekday-mornings = {
+            cadence      = "DAILY"
+            enabled      = false
+            weekdays     = ["MONDAY", "TUESDAY"]
+            start_hour   = 8
+            start_minute = 0
+            end_hour     = 9
+            end_minute   = 0
+            autoscaling = {
+              min_replica = 0
+              max_replica = 1
+            }
+          }
+        }
+      }
     }
     staging = {
       autoscaling = {
         min_replica = 0
         max_replica = 1
       }
+      autoscaling_schedules = {
+        timezone = "America/New_York"
+        schedules = {
+          launch = {
+            cadence  = "ONE_TIME"
+            enabled  = false
+            start_at = %[3]q
+            end_at   = %[4]q
+            autoscaling = {
+              min_replica = 0
+              max_replica = 1
+            }
+          }
+        }
+      }
     }
   }
 }
-`, modelName, sourceDir),
+`, modelName, sourceDir, launchStartAt, launchEndAt),
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue("baseten_model.test",
 						tfjsonpath.New("environments").AtMapKey("production").
@@ -147,6 +216,11 @@ resource "baseten_model" "test" {
 						tfjsonpath.New("environments").AtMapKey("staging").
 							AtMapKey("autoscaling").AtMapKey("max_replica"),
 						knownvalue.Int64Exact(1)),
+					statecheck.ExpectKnownValue("baseten_model.test",
+						tfjsonpath.New("environments").AtMapKey("staging").
+							AtMapKey("autoscaling_schedules").AtMapKey("schedules").
+							AtMapKey("launch").AtMapKey("start_at"),
+						knownvalue.StringExact(launchStartAt)),
 					deploymentKept.AddStateValue("baseten_model.test", tfjsonpath.New("deployment_id")),
 				},
 			},
@@ -259,6 +333,24 @@ resource "baseten_model" "adopted" {
       autoscaling = {
         min_replica = 0
         max_replica = 1
+      }
+      autoscaling_schedules = {
+        timezone = "UTC"
+        schedules = {
+          weekends = {
+            cadence      = "DAILY"
+            enabled      = false
+            weekdays     = ["SATURDAY", "SUNDAY"]
+            start_hour   = 0
+            start_minute = 0
+            end_hour     = 6
+            end_minute   = 0
+            autoscaling = {
+              min_replica = 0
+              max_replica = 1
+            }
+          }
+        }
       }
     }
   }
@@ -387,9 +479,10 @@ resource "baseten_model" "test" {
 	})
 }
 
-// accFinishPromotion rolls forward any in-progress promotion into an environment
-// and waits for it to finish.
-func accFinishPromotion(t *testing.T, modelName, envName string) {
+// accWaitForPromotion waits for any in-progress promotion into an environment to
+// finish. It does not force it forward: a model's first promotion has no
+// workflow to signal, and forcing it fails the release.
+func accWaitForPromotion(t *testing.T, modelName, envName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), accPromotionTimeout)
@@ -400,7 +493,6 @@ func accFinishPromotion(t *testing.T, modelName, envName string) {
 		t.Fatalf("model %q not found", modelName)
 	}
 
-	signaled := false
 	for {
 		environment, err := accClient(t).API().GetModelsEnvironmentsEnvName(ctx, modelID, envName)
 		if err != nil {
@@ -412,13 +504,6 @@ func accFinishPromotion(t *testing.T, modelName, envName string) {
 		}
 		if promotion.ErrorMessage != nil {
 			t.Fatalf("promotion into %q failed: %s", envName, *promotion.ErrorMessage)
-		}
-		// Rolling forward is a signal, so the promotion finishes some time after.
-		if !signaled {
-			if _, err := accClient(t).API().PostModelsEnvironmentsForceRollForwardPromotion(ctx, modelID, envName); err != nil {
-				t.Fatalf("rolling forward the promotion into %q: %v", envName, err)
-			}
-			signaled = true
 		}
 		select {
 		case <-ctx.Done():

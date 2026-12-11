@@ -223,10 +223,17 @@ environments = {
 - Settings left out of an entry keep their current value. Baseten has no way to
   reset a setting to its default, so deleting a line does nothing and the plan
   warns when a value in state stops being configured.
-- Settings are written before the push in the same apply, so a rollout uses the
-  settings that apply asked for. The apply that creates the model is inverted,
-  since the model has to exist first, so a new model's first deployment always
-  rolls out on Baseten's defaults.
+- Settings are written to the environment directly when the apply makes them,
+  except in an environment the apply pushes into through `push.environment`.
+  There `autoscaling`, `request_backpressure` and `autoscaling_schedules` go with
+  the push: the new deployment starts with them, and the environment takes them
+  when the promotion completes, not when `wait` returns. Until then a plan shows
+  them as changes, and applying it may be rejected, since Baseten refuses most
+  setting changes mid-promotion. A promotion that fails never lands them, and
+  the next apply writes them directly. That environment's `promotion` settings
+  are written before the push so its promotion uses them, or, when the push
+  creates the environment or the model, sent as the push's
+  `promotion_settings_override` and written after.
 - A push into an environment named here creates it if the model does not have
   it yet, which is how the apply that creates a model can push straight into
   `staging`. Every model has production, so a push with `push.environment`
@@ -260,6 +267,11 @@ Without `wait`, an apply returns as soon as the deployment is created, so a
 build that fails later surfaces as drift on a later plan instead of as an apply
 error. A `timeouts` expiry stops the wait, not the deploy. Baseten keeps going
 and the next plan reads the result.
+
+`wait` covers the deployment, not the promotion that follows it, which can take
+much longer with a rolling deploy. Environment settings sent with the push land
+when that promotion completes, so they can still show as changes after a
+waited apply.
 
 ## Destroying
 
@@ -307,8 +319,18 @@ apply it first. To stop managing something without deleting it, use
 
 Optional:
 
-- `autoscaling` (Attributes) Autoscaling settings for the environment. Attributes left out keep their current values rather than resetting to Baseten's defaults. (see [below for nested schema](#nestedatt--environments--autoscaling))
-- `promotion` (Attributes) Promotion settings for the environment. Attributes left out keep their current values rather than resetting to Baseten's defaults. (see [below for nested schema](#nestedatt--environments--promotion))
+- `autoscaling` (Attributes) Autoscaling settings for the environment. Attributes left out keep their current values rather than resetting to Baseten's defaults.
+
+Written to the environment when the apply runs, except when the apply pushes into this environment through `push.environment`. Then it goes with the push: the new deployment starts with it, and the environment takes it when the promotion completes, not when `push.wait` returns. Until then a plan shows it as a change. (see [below for nested schema](#nestedatt--environments--autoscaling))
+- `autoscaling_schedules` (Attributes) Autoscaling schedules for the environment, which override `autoscaling` while active. Left out, Terraform does not manage schedules: the current ones are kept and not read into state. Once set, `schedules` is the complete set, and removing this block later stops managing schedules without deleting them.
+
+Written to the environment when the apply runs, except when the apply pushes into this environment through `push.environment`. Then it goes with the push: the new deployment starts with it, and the environment takes it when the promotion completes, not when `push.wait` returns. Until then a plan shows it as a change. (see [below for nested schema](#nestedatt--environments--autoscaling_schedules))
+- `promotion` (Attributes) Promotion settings for the environment. Attributes left out keep their current values rather than resetting to Baseten's defaults.
+
+Written to the environment when the apply runs. When the apply pushes into this environment through `push.environment`, they are written before the push so its promotion uses them. If the push creates the environment or the model, they go with the push as its `promotion_settings_override` instead, unless that is set, and are written after. (see [below for nested schema](#nestedatt--environments--promotion))
+- `request_backpressure` (Attributes) Request backpressure settings for the environment. Left out, the current settings are kept. Once set, the block is exact: leaving out `policy` clears it.
+
+Written to the environment when the apply runs, except when the apply pushes into this environment through `push.environment`. Then it goes with the push: the new deployment starts with it, and the environment takes it when the promotion completes, not when `push.wait` returns. Until then a plan shows it as a change. (see [below for nested schema](#nestedatt--environments--request_backpressure))
 
 Read-Only:
 
@@ -330,6 +352,53 @@ Optional:
 - `target_utilization_percentage` (Number) Target utilization percentage for scaling up and down.
 
 
+<a id="nestedatt--environments--autoscaling_schedules"></a>
+### Nested Schema for `environments.autoscaling_schedules`
+
+Optional:
+
+- `schedules` (Attributes Map) Schedules keyed by name, which is unique among the environment's schedules. This is the complete set: schedules at Baseten that are not listed are deleted. (see [below for nested schema](#nestedatt--environments--autoscaling_schedules--schedules))
+- `timezone` (String) IANA timezone shared by every schedule on the environment, for example `America/New_York`. Required for the first schedule. Left out, the current timezone is kept.
+
+<a id="nestedatt--environments--autoscaling_schedules--schedules"></a>
+### Nested Schema for `environments.autoscaling_schedules.schedules`
+
+Required:
+
+- `autoscaling` (Attributes) Autoscaling settings while the schedule is active. Attributes left out follow the environment's own `autoscaling`. (see [below for nested schema](#nestedatt--environments--autoscaling_schedules--schedules--autoscaling))
+- `cadence` (String) Shape of the schedule. One of `DAILY` or `HOURLY`, which are recurring and use `weekdays` and the hour and minute window, or `ONE_TIME`, which uses `start_at` and `end_at`.
+
+Optional:
+
+- `enabled` (Boolean) Whether the schedule is enabled. Defaults to true.
+- `end_at` (String) Exclusive end of the schedule window in RFC 3339 format. Required for one-time schedules.
+- `end_hour` (Number) End hour in the environment schedule timezone. Omit for unrestricted `HOURLY` schedules. Recurring schedules only.
+- `end_minute` (Number) End minute of the schedule window. Required for recurring schedules.
+- `start_at` (String) Inclusive start of the schedule window in RFC 3339 format. New schedules must start in the future. Required for one-time schedules.
+- `start_hour` (Number) Start hour in the environment schedule timezone. Omit for unrestricted `HOURLY` schedules. Recurring schedules only.
+- `start_minute` (Number) Start minute of the schedule window. Required for recurring schedules.
+- `weekdays` (Set of String) Weekdays on which the schedule runs, for example `MONDAY`. Recurring schedules only.
+
+<a id="nestedatt--environments--autoscaling_schedules--schedules--autoscaling"></a>
+### Nested Schema for `environments.autoscaling_schedules.schedules.autoscaling`
+
+Required:
+
+- `max_replica` (Number) Maximum number of replicas.
+- `min_replica` (Number) Minimum number of replicas.
+
+Optional:
+
+- `autoscaling_window` (Number) Timeframe of traffic considered for autoscaling decisions, in seconds.
+- `concurrency_target` (Number) Number of requests per replica before scaling up.
+- `max_scale_down_rate` (Number) Maximum percentage of replicas that can be removed per autoscaling window.
+- `scale_down_delay` (Number) Waiting period before scaling down any active replica, in seconds.
+- `target_in_flight_tokens` (Number) Target number of in-flight tokens for autoscaling decisions. Early access only.
+- `target_utilization_percentage` (Number) Target utilization percentage for scaling up and down.
+
+
+
+
 <a id="nestedatt--environments--promotion"></a>
 ### Nested Schema for `environments.promotion`
 
@@ -339,20 +408,28 @@ Optional:
 - `ramp_up_duration_seconds` (Number) Duration of the ramp up, in seconds.
 - `ramp_up_while_promoting` (Boolean) Whether to ramp up traffic while promoting.
 - `redeploy_on_promotion` (Boolean) Whether to deploy on all promotions. Enabling this flag allows model code to safely handle environment-specific logic. When a deployment is promoted, a new deployment is created with a copy of the image.
-- `rolling_deploy` (Attributes) Rolling deploy orchestration for promotions to this environment. Setting any of the tuning attributes without `enabled = true` stores the values without turning rolling deploy on. (see [below for nested schema](#nestedatt--environments--promotion--rolling_deploy))
+- `rolling_deploy` (Attributes) Rolling deploy orchestration for the promotion. Setting any of the tuning attributes without `enabled = true` stores the values without turning rolling deploy on. (see [below for nested schema](#nestedatt--environments--promotion--rolling_deploy))
 
 <a id="nestedatt--environments--promotion--rolling_deploy"></a>
 ### Nested Schema for `environments.promotion.rolling_deploy`
 
 Optional:
 
-- `enabled` (Boolean) Whether the environment should rely on rolling deploy orchestration. Defaults to false at Baseten, so rolling deploy stays off until this is set.
+- `enabled` (Boolean) Whether to rely on rolling deploy orchestration. Defaults to false at Baseten, so rolling deploy stays off until this is set.
 - `max_surge_percent` (Number) The maximum surge percentage for rolling deploys.
 - `max_unavailable_percent` (Number) The maximum unavailable percentage for rolling deploys.
 - `replica_overhead_percent` (Number) The replica overhead percentage for rolling deploys.
 - `stabilization_time_seconds` (Number) The stabilization time in seconds for rolling deploys.
 - `strategy` (String) The rolling deploy strategy to use for promotions. Currently `REPLICA`.
 
+
+
+<a id="nestedatt--environments--request_backpressure"></a>
+### Nested Schema for `environments.request_backpressure`
+
+Optional:
+
+- `policy` (String) Backpressure policy to apply. One of `QUEUE_ON_FULL` or `REJECT_ON_FULL`. Null indicates no policy, clearing an existing one.
 
 
 
@@ -371,6 +448,8 @@ Changing this does not push. It applies to the next push.
 Changing this does not push, and does not rename the deployment already running. It applies to the next push.
 - `environment` (String) Environment the next push deploys into. A push to `production`, which every model has, or with this unset, always has an environment to land in. So does a push to an environment configured in `environments`: the push creates it when the model does not have it yet, which is what lets one apply create a model and push straight into a new environment. Any other environment must already exist on the model, or the push fails.
 
+When the environment is configured in `environments`, its settings go with the push and land when the promotion completes. Each setting there says how.
+
 Changing this does not push, and does not move the deployment already running. It applies to the next push, the same way `--environment` applies to `baseten model push`. To move what is deployed now, promote it outside Terraform.
 - `labels` (Map of String) Labels for the deployment a push creates.
 
@@ -378,6 +457,9 @@ Changing this does not push, and does not relabel the deployment already running
 - `preserve_env_instance_type` (Boolean) Whether a push into `environment` keeps that environment's current instance type instead of the one in the configuration. Defaults to false.
 
 Changing this does not push. It applies to the next push.
+- `promotion_settings_override` (Attributes) Promotion settings for the promotion a push into `environment` starts, instead of the environment's own. Only that one promotion uses them: the environment keeps its `promotion` settings. Requires `environment`.
+
+Changing this does not push. It applies to the next push. (see [below for nested schema](#nestedatt--push--promotion_settings_override))
 - `region` (String) Slug of the region the next push deploys into, as `baseten model push --region` takes. Leave unset to let Baseten choose.
 
 Changing this does not push, and does not move the deployment already running. It applies to the next push.
@@ -390,6 +472,31 @@ Unlike taking over `source_hash`, this composes with automatic hashing, so bumpi
 - `wait` (Boolean) Whether to wait for a pushed deployment to finish deploying, failing the apply if it does not become active. Defaults to false, which returns as soon as the deployment is created, so a later build failure surfaces as drift rather than an apply error. The resource-level `timeouts` block bounds the wait.
 
 Changing this does not push. It applies to the next push.
+
+<a id="nestedatt--push--promotion_settings_override"></a>
+### Nested Schema for `push.promotion_settings_override`
+
+Optional:
+
+- `promotion_cleanup_strategy` (String) The cleanup strategy to use after a promotion completes. One of `KEEP`, `SCALE_TO_ZERO`, or `DEACTIVATE`.
+- `ramp_up_duration_seconds` (Number) Duration of the ramp up, in seconds.
+- `ramp_up_while_promoting` (Boolean) Whether to ramp up traffic while promoting.
+- `redeploy_on_promotion` (Boolean) Whether to deploy on all promotions. Enabling this flag allows model code to safely handle environment-specific logic. When a deployment is promoted, a new deployment is created with a copy of the image.
+- `rolling_deploy` (Attributes) Rolling deploy orchestration for the promotion. Setting any of the tuning attributes without `enabled = true` stores the values without turning rolling deploy on. (see [below for nested schema](#nestedatt--push--promotion_settings_override--rolling_deploy))
+
+<a id="nestedatt--push--promotion_settings_override--rolling_deploy"></a>
+### Nested Schema for `push.promotion_settings_override.rolling_deploy`
+
+Optional:
+
+- `enabled` (Boolean) Whether to rely on rolling deploy orchestration. Defaults to false at Baseten, so rolling deploy stays off until this is set.
+- `max_surge_percent` (Number) The maximum surge percentage for rolling deploys.
+- `max_unavailable_percent` (Number) The maximum unavailable percentage for rolling deploys.
+- `replica_overhead_percent` (Number) The replica overhead percentage for rolling deploys.
+- `stabilization_time_seconds` (Number) The stabilization time in seconds for rolling deploys.
+- `strategy` (String) The rolling deploy strategy to use for promotions. Currently `REPLICA`.
+
+
 
 
 <a id="nestedatt--timeouts"></a>

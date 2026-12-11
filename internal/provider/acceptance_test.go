@@ -18,8 +18,8 @@ import (
 // body and therefore cannot use the test's own context.
 const accCleanupTimeout = 60 * time.Second
 
-// accPromotionTimeout bounds how long a promotion takes to finish once rolled
-// forward, and accPromotionPollInterval paces the checks.
+// accPromotionTimeout bounds how long a promotion takes to finish on its own, and
+// accPromotionPollInterval paces the checks.
 const (
 	accPromotionTimeout      = 5 * time.Minute
 	accPromotionPollInterval = 5 * time.Second

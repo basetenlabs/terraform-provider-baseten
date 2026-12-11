@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // Settings attributes are all Optional+Computed, so deleting a line means "leave
@@ -21,10 +22,19 @@ import (
 // objects stay as types.Object rather than Go structs because a newly added
 // entry plans them unknown, which a struct pointer cannot represent.
 type modelEnvironmentModel struct {
-	Autoscaling      types.Object `tfsdk:"autoscaling"`
-	Promotion        types.Object `tfsdk:"promotion"`
-	CreatedAt        types.String `tfsdk:"created_at"`
-	InstanceTypeName types.String `tfsdk:"instance_type_name"`
+	Autoscaling          types.Object `tfsdk:"autoscaling"`
+	AutoscalingSchedules types.Object `tfsdk:"autoscaling_schedules"`
+	Promotion            types.Object `tfsdk:"promotion"`
+	RequestBackpressure  types.Object `tfsdk:"request_backpressure"`
+	CreatedAt            types.String `tfsdk:"created_at"`
+	InstanceTypeName     types.String `tfsdk:"instance_type_name"`
+}
+
+// modelRequestBackpressureModel is exact once configured: Policy is Optional
+// without Computed, so a configured block with no policy means none, and clears
+// one Baseten has.
+type modelRequestBackpressureModel struct {
+	Policy types.String `tfsdk:"policy"`
 }
 
 type modelAutoscalingModel struct {
@@ -58,21 +68,52 @@ type modelRollingDeployModel struct {
 	ReplicaOverheadPercent   types.Int64  `tfsdk:"replica_overhead_percent"`
 }
 
+// modelPushedSettingDescription ends the description of each environment setting
+// that goes with a push into the environment rather than being written to it.
+const modelPushedSettingDescription = "\n\nWritten to the environment when the apply runs, except when the " +
+	"apply pushes into this environment through `push.environment`. Then it goes with the push: the new " +
+	"deployment starts with it, and the environment takes it when the promotion completes, not when " +
+	"`push.wait` returns. Until then a plan shows it as a change."
+
 func modelEnvironmentSchemaAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"autoscaling": schema.SingleNestedAttribute{
 			MarkdownDescription: "Autoscaling settings for the environment. Attributes left out keep their " +
-				"current values rather than resetting to Baseten's defaults.",
+				"current values rather than resetting to Baseten's defaults." + modelPushedSettingDescription,
 			Optional:   true,
 			Computed:   true,
 			Attributes: modelAutoscalingSchemaAttributes(),
 		},
+		"autoscaling_schedules": schema.SingleNestedAttribute{
+			MarkdownDescription: "Autoscaling schedules for the environment, which override `autoscaling` " +
+				"while active. Left out, Terraform does not manage schedules: the current ones are kept and not " +
+				"read into state. Once set, `schedules` is the complete set, and removing this block later stops " +
+				"managing schedules without deleting them." + modelPushedSettingDescription,
+			// Not Computed, unlike the other settings: Terraform only keeps a prior
+			// value for an omitted nested attribute when everything inside it is
+			// computable, and schedules have required and configuration-only
+			// fields. So a block left out stays null, and Read keeps it null.
+			Optional:   true,
+			Attributes: modelAutoscalingSchedulesSchemaAttributes(),
+		},
 		"promotion": schema.SingleNestedAttribute{
 			MarkdownDescription: "Promotion settings for the environment. Attributes left out keep their " +
-				"current values rather than resetting to Baseten's defaults.",
+				"current values rather than resetting to Baseten's defaults.\n\n" +
+				"Written to the environment when the apply runs. When the apply pushes into this environment " +
+				"through `push.environment`, they are written before the push so its promotion uses them. If " +
+				"the push creates the environment or the model, they go with the push as its " +
+				"`promotion_settings_override` instead, unless that is set, and are written after.",
 			Optional:   true,
 			Computed:   true,
-			Attributes: modelPromotionSchemaAttributes(),
+			Attributes: modelPromotionSchemaAttributes(true),
+		},
+		"request_backpressure": schema.SingleNestedAttribute{
+			MarkdownDescription: "Request backpressure settings for the environment. Left out, the current " +
+				"settings are kept. Once set, the block is exact: leaving out `policy` clears it." +
+				modelPushedSettingDescription,
+			Optional:   true,
+			Computed:   true,
+			Attributes: modelRequestBackpressureSchemaAttributes(),
 		},
 		"created_at": schema.StringAttribute{
 			MarkdownDescription: "Time the environment was created, in ISO 8601 format.",
@@ -138,74 +179,86 @@ func modelAutoscalingSchemaAttributes() map[string]schema.Attribute {
 	}
 }
 
-func modelPromotionSchemaAttributes() map[string]schema.Attribute {
+// modelPromotionSchemaAttributes describes promotion settings. computed is true for
+// an environment's settings, which read back what the configuration left out, and
+// false for a one-off push override, which is only what was written.
+func modelPromotionSchemaAttributes(computed bool) map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"redeploy_on_promotion": schema.BoolAttribute{
 			MarkdownDescription: "Whether to deploy on all promotions. Enabling this flag allows model code " +
 				"to safely handle environment-specific logic. When a deployment is promoted, a new deployment " +
 				"is created with a copy of the image.",
 			Optional: true,
-			Computed: true,
+			Computed: computed,
 		},
 		"promotion_cleanup_strategy": schema.StringAttribute{
 			MarkdownDescription: "The cleanup strategy to use after a promotion completes. One of `KEEP`, " +
 				"`SCALE_TO_ZERO`, or `DEACTIVATE`.",
 			Optional: true,
-			Computed: true,
+			Computed: computed,
 		},
 		"ramp_up_while_promoting": schema.BoolAttribute{
 			MarkdownDescription: "Whether to ramp up traffic while promoting.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"ramp_up_duration_seconds": schema.Int64Attribute{
 			MarkdownDescription: "Duration of the ramp up, in seconds.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"rolling_deploy": schema.SingleNestedAttribute{
-			MarkdownDescription: "Rolling deploy orchestration for promotions to this environment. Setting " +
-				"any of the tuning attributes without `enabled = true` stores the values without turning " +
-				"rolling deploy on.",
+			MarkdownDescription: "Rolling deploy orchestration for the promotion. Setting any of the tuning " +
+				"attributes without `enabled = true` stores the values without turning rolling deploy on.",
 			Optional:   true,
-			Computed:   true,
-			Attributes: modelRollingDeploySchemaAttributes(),
+			Computed:   computed,
+			Attributes: modelRollingDeploySchemaAttributes(computed),
 		},
 	}
 }
 
-func modelRollingDeploySchemaAttributes() map[string]schema.Attribute {
+func modelRequestBackpressureSchemaAttributes() map[string]schema.Attribute {
+	return map[string]schema.Attribute{
+		"policy": schema.StringAttribute{
+			MarkdownDescription: "Backpressure policy to apply. One of `QUEUE_ON_FULL` or `REJECT_ON_FULL`. " +
+				"Null indicates no policy, clearing an existing one.",
+			Optional: true,
+		},
+	}
+}
+
+func modelRollingDeploySchemaAttributes(computed bool) map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"enabled": schema.BoolAttribute{
-			MarkdownDescription: "Whether the environment should rely on rolling deploy orchestration. " +
-				"Defaults to false at Baseten, so rolling deploy stays off until this is set.",
+			MarkdownDescription: "Whether to rely on rolling deploy orchestration. Defaults to false at " +
+				"Baseten, so rolling deploy stays off until this is set.",
 			Optional: true,
-			Computed: true,
+			Computed: computed,
 		},
 		"strategy": schema.StringAttribute{
 			MarkdownDescription: "The rolling deploy strategy to use for promotions. Currently `REPLICA`.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"max_surge_percent": schema.Int64Attribute{
 			MarkdownDescription: "The maximum surge percentage for rolling deploys.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"max_unavailable_percent": schema.Int64Attribute{
 			MarkdownDescription: "The maximum unavailable percentage for rolling deploys.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"stabilization_time_seconds": schema.Int64Attribute{
 			MarkdownDescription: "The stabilization time in seconds for rolling deploys.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 		"replica_overhead_percent": schema.Int64Attribute{
 			MarkdownDescription: "The replica overhead percentage for rolling deploys.",
 			Optional:            true,
-			Computed:            true,
+			Computed:            computed,
 		},
 	}
 }
@@ -250,7 +303,7 @@ func modelEnvironmentFromAPI(ctx context.Context, environment *managementapi.Env
 	})
 	diags.Append(autoscalingDiags...)
 
-	rollingDeployAttrTypes := attrTypesOf(modelRollingDeploySchemaAttributes())
+	rollingDeployAttrTypes := attrTypesOf(modelRollingDeploySchemaAttributes(true))
 	rollingDeploySettings := modelRollingDeployModel{Enabled: modelBoolPointerValue(environment.PromotionSettings.RollingDeploy)}
 	if config := environment.PromotionSettings.RollingDeployConfig; config != nil {
 		rollingDeploySettings.MaxSurgePercent = modelInt64PointerValue(config.MaxSurgePercent)
@@ -273,14 +326,27 @@ func modelEnvironmentFromAPI(ctx context.Context, environment *managementapi.Env
 	if strategy := environment.PromotionSettings.PromotionCleanupStrategy; strategy != nil {
 		promotionSettings.PromotionCleanupStrategy = types.StringValue(string(*strategy))
 	}
-	promotion, promotionDiags := types.ObjectValueFrom(ctx, attrTypesOf(modelPromotionSchemaAttributes()), &promotionSettings)
+	promotion, promotionDiags := types.ObjectValueFrom(ctx, attrTypesOf(modelPromotionSchemaAttributes(true)), &promotionSettings)
 	diags.Append(promotionDiags...)
 
+	requestBackpressureSettings := modelRequestBackpressureModel{Policy: types.StringNull()}
+	if policy := environment.RequestBackpressureSettings.Policy; policy != nil {
+		requestBackpressureSettings.Policy = types.StringValue(string(*policy))
+	}
+	requestBackpressure, requestBackpressureDiags := types.ObjectValueFrom(
+		ctx, attrTypesOf(modelRequestBackpressureSchemaAttributes()), &requestBackpressureSettings)
+	diags.Append(requestBackpressureDiags...)
+
+	autoscalingSchedules, autoscalingSchedulesDiags := modelAutoscalingSchedulesFromAPI(ctx, environment.AutoscalingSchedules)
+	diags.Append(autoscalingSchedulesDiags...)
+
 	entry = modelEnvironmentModel{
-		Autoscaling:      autoscaling,
-		Promotion:        promotion,
-		CreatedAt:        types.StringValue(environment.CreatedAt.Format(time.RFC3339)),
-		InstanceTypeName: types.StringValue(environment.InstanceType.Name),
+		Autoscaling:          autoscaling,
+		AutoscalingSchedules: autoscalingSchedules,
+		Promotion:            promotion,
+		RequestBackpressure:  requestBackpressure,
+		CreatedAt:            types.StringValue(environment.CreatedAt.Format(time.RFC3339)),
+		InstanceTypeName:     types.StringValue(environment.InstanceType.Name),
 	}
 	return entry, diags
 }
@@ -358,6 +424,76 @@ func modelPromotionUpdate(ctx context.Context, object types.Object) (*management
 		return nil, diags
 	}
 	return &update, diags
+}
+
+// modelRequestBackpressureUpdate builds the backpressure payload when the planned
+// policy differs from current, which is null for an environment that does not
+// exist yet. It compares directly rather than through modelChangedSettings,
+// because a null policy here is a value, the one that clears it, and not an
+// absence. An unknown block is one the configuration left out, so nothing is
+// sent.
+func modelRequestBackpressureUpdate(
+	ctx context.Context,
+	planned, current types.Object,
+) (*managementapi.UpdateRequestBackpressureSettings, diag.Diagnostics) {
+	if !modelIsSet(planned) {
+		return nil, nil
+	}
+	var plannedSettings, currentSettings modelRequestBackpressureModel
+	diags := planned.As(ctx, &plannedSettings, modelObjectAsOptions)
+	diags.Append(current.As(ctx, &currentSettings, modelObjectAsOptions)...)
+	if diags.HasError() || plannedSettings.Policy.IsUnknown() || plannedSettings.Policy.Equal(currentSettings.Policy) {
+		return nil, diags
+	}
+
+	var policy *managementapi.RequestBackpressurePolicy
+	if !plannedSettings.Policy.IsNull() {
+		value := managementapi.RequestBackpressurePolicy(plannedSettings.Policy.ValueString())
+		policy = &value
+	}
+	return &managementapi.UpdateRequestBackpressureSettings{Policy: managementapi.NewOptional(policy)}, diags
+}
+
+// modelChangedSettings keeps only the planned settings that differ from what
+// Baseten reports, nulling the rest so the update builders leave them out. A
+// PATCH then carries only what changed, which matters beyond tidiness: Baseten
+// rejects some fields during a rolling promotion even when their value is the
+// same.
+func modelChangedSettings(ctx context.Context, planned, fetched types.Object) (types.Object, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if !modelIsSet(planned) || !modelIsSet(fetched) {
+		return planned, diags
+	}
+
+	attrTypes := planned.AttributeTypes(ctx)
+	fetchedAttributes := fetched.Attributes()
+	changed := make(map[string]attr.Value, len(attrTypes))
+	for name, plannedValue := range planned.Attributes() {
+		fetchedValue := fetchedAttributes[name]
+		plannedObject, plannedIsObject := plannedValue.(types.Object)
+		fetchedObject, fetchedIsObject := fetchedValue.(types.Object)
+		if plannedIsObject && fetchedIsObject {
+			changedObject, changedDiags := modelChangedSettings(ctx, plannedObject, fetchedObject)
+			diags.Append(changedDiags...)
+			changed[name] = changedObject
+			continue
+		}
+		if !plannedValue.Equal(fetchedValue) {
+			changed[name] = plannedValue
+			continue
+		}
+		attrType := attrTypes[name]
+		null, err := attrType.ValueFromTerraform(ctx, tftypes.NewValue(attrType.TerraformType(ctx), nil))
+		if err != nil {
+			diags.AddError("Unable to compare environment settings", err.Error())
+			return planned, diags
+		}
+		changed[name] = null
+	}
+
+	changedObject, objectDiags := types.ObjectValue(attrTypes, changed)
+	diags.Append(objectDiags...)
+	return changedObject, diags
 }
 
 // modelMergeSettings decides what an apply records for a setting: what Baseten
