@@ -143,8 +143,9 @@ func TestModelResourceUpdatePushSettings(t *testing.T) {
 			fake = apiFake
 
 			push := modelPushModel{
-				ConfigDir:  types.StringValue(dir),
-				SourceHash: types.StringValue("hash-pushed"),
+				ConfigDir:    types.StringValue(dir),
+				SourceHash:   types.StringValue("hash-pushed"),
+				DeploymentID: types.StringValue("deployment-1"),
 			}
 			if tc.pushEnv != "" {
 				push.Environment = types.StringValue(tc.pushEnv)
@@ -155,8 +156,7 @@ func TestModelResourceUpdatePushSettings(t *testing.T) {
 				CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
 				DeletionProtection:            types.BoolValue(true),
 				EnvironmentDeletionProtection: types.BoolValue(true),
-				DeploymentID:                  types.StringValue("deployment-1"),
-				Push:                          testModelPushObject(t, push),
+				Pushes:                        testModelPushes(t, push),
 				Environments: testModelEnvironments(t, map[string]modelEnvironmentModel{
 					"production": {},
 				}),
@@ -165,7 +165,7 @@ func TestModelResourceUpdatePushSettings(t *testing.T) {
 			planned := prior
 			if tc.pushes {
 				push.SourceHash = types.StringValue("hash-edited")
-				planned.DeploymentID = types.StringUnknown()
+				push.DeploymentID = types.StringUnknown()
 			}
 			if tc.override {
 				push.PromotionOverride = testModelObject(t, modelPromotionSchemaAttributes(false), &modelPromotionModel{
@@ -173,7 +173,7 @@ func TestModelResourceUpdatePushSettings(t *testing.T) {
 					RollingDeploy:         types.ObjectNull(attrTypesOf(modelRollingDeploySchemaAttributes(false))),
 				})
 			}
-			planned.Push = testModelPushObject(t, push)
+			planned.Pushes = testModelPushes(t, push)
 			planned.Environments = testModelEnvironments(t, map[string]modelEnvironmentModel{
 				"production": testPushSettingsEnvironment(t, 3),
 				"staging":    testPushSettingsEnvironment(t, 2),
@@ -251,8 +251,8 @@ func TestModelResourceUpdatePushSettings(t *testing.T) {
 			if got := testModelAutoscalingOf(t, entries["staging"]).MinReplica.ValueInt64(); got != 2 {
 				t.Errorf("got staging min_replica %d in state, want the planned 2", got)
 			}
-			if tc.pushes && got.DeploymentID.ValueString() != "deployment-2" {
-				t.Errorf("got deployment_id %q, want the pushed deployment-2", got.DeploymentID.ValueString())
+			if gotID := testModelPushEntries(t, got)[0].DeploymentID.ValueString(); tc.pushes && gotID != "deployment-2" {
+				t.Errorf("got deployment_id %q, want the pushed deployment-2", gotID)
 			}
 		})
 	}
@@ -293,10 +293,11 @@ func TestModelResourceUpdatePushCreatesEnvironmentFailedWait(t *testing.T) {
 	fake = apiFake
 
 	push := modelPushModel{
-		ConfigDir:   types.StringValue(dir),
-		SourceHash:  types.StringValue("hash-pushed"),
-		Environment: types.StringValue("staging"),
-		Wait:        types.BoolValue(true),
+		ConfigDir:    types.StringValue(dir),
+		SourceHash:   types.StringValue("hash-pushed"),
+		Environment:  types.StringValue("staging"),
+		Wait:         types.BoolValue(true),
+		DeploymentID: types.StringValue("deployment-1"),
 	}
 	prior := modelResourceModel{
 		ID:                            types.StringValue("model-1"),
@@ -304,14 +305,13 @@ func TestModelResourceUpdatePushCreatesEnvironmentFailedWait(t *testing.T) {
 		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		DeploymentID:                  types.StringValue("deployment-1"),
-		Push:                          testModelPushObject(t, push),
+		Pushes:                        testModelPushes(t, push),
 		Environments:                  testModelEnvironments(t, map[string]modelEnvironmentModel{}),
 	}
 	planned := prior
 	push.SourceHash = types.StringValue("hash-edited")
-	planned.Push = testModelPushObject(t, push)
-	planned.DeploymentID = types.StringUnknown()
+	push.DeploymentID = types.StringUnknown()
+	planned.Pushes = testModelPushes(t, push)
 	planned.Environments = testModelEnvironments(t, map[string]modelEnvironmentModel{
 		"staging": testPushSettingsEnvironment(t, 2),
 	})
@@ -330,12 +330,9 @@ func TestModelResourceUpdatePushCreatesEnvironmentFailedWait(t *testing.T) {
 	if diags := resp.State.Get(t.Context(), &got); diags.HasError() {
 		t.Fatalf("reading resulting state: %v", diags)
 	}
-	if got.DeploymentID.ValueString() != "deployment-2" {
-		t.Errorf("got deployment_id %q, want the pushed deployment-2", got.DeploymentID.ValueString())
-	}
-	gotPush, _, diags := modelPushEntry(t.Context(), got.Push)
-	if diags.HasError() {
-		t.Fatalf("reading push from state: %v", diags)
+	gotPush := testModelPushEntries(t, got)[0]
+	if gotPush.DeploymentID.ValueString() != "deployment-2" {
+		t.Errorf("got deployment_id %q, want the pushed deployment-2", gotPush.DeploymentID.ValueString())
 	}
 	if gotPush.SourceHash.ValueString() != "hash-edited" {
 		t.Errorf("got source_hash %q, want the pushed hash-edited, or the next apply pushes it again",
@@ -436,7 +433,7 @@ func TestModelResourceCreatePushSettings(t *testing.T) {
 				Name:                          types.StringValue("whisper"),
 				DeletionProtection:            types.BoolValue(true),
 				EnvironmentDeletionProtection: types.BoolValue(true),
-				Push:                          testModelPushObject(t, push),
+				Pushes:                        testModelPushes(t, push),
 				Environments: testModelEnvironments(t, map[string]modelEnvironmentModel{
 					"production": testPushSettingsEnvironment(t, 3),
 				}),

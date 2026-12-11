@@ -3,17 +3,17 @@
 resource "baseten_model" "phi_3_mini" {
   name = "Phi 3 Mini"
 
-  push = {
+  pushes = [{
     # A model directory holding config.yaml and model/model.py. Editing any
     # file it uploads pushes a new deployment.
     config_dir = "${path.module}/phi-3-mini"
 
-    # Where the next push lands. Does not move the deployment already running.
+    # Where the push lands.
     environment = "production"
 
     # Fail the apply if the deployment does not become active.
     wait = true
-  }
+  }]
 
   environments = {
     production = {

@@ -73,11 +73,11 @@ func TestAccModelManaged(t *testing.T) {
 resource "baseten_model" "test" {
   name = %[1]q
 
-  push = {
+  pushes = [{
     config_dir  = %[2]q
     environment = "production"
     wait        = true
-  }
+  }]
 
   environments = {
     production = {
@@ -124,9 +124,9 @@ data "baseten_model" "test" {
 					statecheck.ExpectKnownValue("baseten_model.test",
 						tfjsonpath.New("id"), knownvalue.NotNull()),
 					statecheck.ExpectKnownValue("baseten_model.test",
-						tfjsonpath.New("deployment_id"), knownvalue.NotNull()),
+						accPushPath(0, "deployment_id"), knownvalue.NotNull()),
 					statecheck.ExpectKnownValue("baseten_model.test",
-						tfjsonpath.New("push").AtMapKey("source_hash"), knownvalue.NotNull()),
+						accPushPath(0, "source_hash"), knownvalue.NotNull()),
 					statecheck.ExpectKnownValue("baseten_model.test",
 						tfjsonpath.New("environments").AtMapKey("production").
 							AtMapKey("autoscaling").AtMapKey("min_replica"),
@@ -134,10 +134,10 @@ data "baseten_model" "test" {
 					// The push waited, so what Terraform deployed is what
 					// production serves, and the data source has to agree.
 					statecheck.CompareValuePairs(
-						"baseten_model.test", tfjsonpath.New("deployment_id"),
+						"baseten_model.test", accPushPath(0, "deployment_id"),
 						"data.baseten_model.test", tfjsonpath.New("production_deployment_id"),
 						compare.ValuesSame()),
-					deploymentKept.AddStateValue("baseten_model.test", tfjsonpath.New("deployment_id")),
+					deploymentKept.AddStateValue("baseten_model.test", accPushPath(0, "deployment_id")),
 				},
 			},
 
@@ -151,11 +151,11 @@ data "baseten_model" "test" {
 resource "baseten_model" "test" {
   name = %[1]q
 
-  push = {
+  pushes = [{
     config_dir  = %[2]q
     environment = "production"
     wait        = true
-  }
+  }]
 
   environments = {
     production = {
@@ -221,7 +221,7 @@ resource "baseten_model" "test" {
 							AtMapKey("autoscaling_schedules").AtMapKey("schedules").
 							AtMapKey("launch").AtMapKey("start_at"),
 						knownvalue.StringExact(launchStartAt)),
-					deploymentKept.AddStateValue("baseten_model.test", tfjsonpath.New("deployment_id")),
+					deploymentKept.AddStateValue("baseten_model.test", accPushPath(0, "deployment_id")),
 				},
 			},
 
@@ -232,11 +232,11 @@ resource "baseten_model" "test" {
 resource "baseten_model" "test" {
   name = %[1]q
 
-  push = {
+  pushes = [{
     config_dir  = %[2]q
     environment = "production"
     wait        = true
-  }
+  }]
 
   environments = {
     production = {
@@ -261,11 +261,11 @@ resource "baseten_model" "test" {
   name                            = %[1]q
   environment_deletion_protection = false
 
-  push = {
+  pushes = [{
     config_dir  = %[2]q
     environment = "production"
     wait        = true
-  }
+  }]
 
   environments = {
     production = {
@@ -282,7 +282,7 @@ resource "baseten_model" "test" {
 					statecheck.ExpectKnownValue("baseten_model.test",
 						tfjsonpath.New("environments"),
 						knownvalue.MapSizeExact(1)),
-					deploymentKept.AddStateValue("baseten_model.test", tfjsonpath.New("deployment_id")),
+					deploymentKept.AddStateValue("baseten_model.test", accPushPath(0, "deployment_id")),
 				},
 			},
 
@@ -299,7 +299,7 @@ resource "baseten_model" "test" {
   name                            = %[1]q
   environment_deletion_protection = false
 
-  push = {
+  pushes = [{
     config_dir  = %[2]q
     environment = "production"
     wait        = true
@@ -307,7 +307,7 @@ resource "baseten_model" "test" {
     labels = {
       owner = "terraform-acceptance"
     }
-  }
+  }]
 
   environments = {
     production = {
@@ -358,10 +358,10 @@ resource "baseten_model" "adopted" {
 `, modelName, sourceDir),
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue("baseten_model.test",
-						tfjsonpath.New("push").AtMapKey("labels").AtMapKey("owner"),
+						accPushPath(0, "labels").AtMapKey("owner"),
 						knownvalue.StringExact("terraform-acceptance")),
-					deploymentKept.AddStateValue("baseten_model.test", tfjsonpath.New("deployment_id")),
-					deploymentReplaced.AddStateValue("baseten_model.test", tfjsonpath.New("deployment_id")),
+					deploymentKept.AddStateValue("baseten_model.test", accPushPath(0, "deployment_id")),
+					deploymentReplaced.AddStateValue("baseten_model.test", accPushPath(0, "deployment_id")),
 
 					// Adopted mode resolves the same model and deploys nothing.
 					statecheck.CompareValuePairs(
@@ -369,9 +369,7 @@ resource "baseten_model" "adopted" {
 						"baseten_model.adopted", tfjsonpath.New("id"),
 						compare.ValuesSame()),
 					statecheck.ExpectKnownValue("baseten_model.adopted",
-						tfjsonpath.New("push"), knownvalue.Null()),
-					statecheck.ExpectKnownValue("baseten_model.adopted",
-						tfjsonpath.New("deployment_id"), knownvalue.Null()),
+						tfjsonpath.New("pushes"), knownvalue.Null()),
 					// Each resource manages only what it names, so the two do
 					// not fight over the model's other environments.
 					statecheck.ExpectKnownValue("baseten_model.adopted",
@@ -390,7 +388,7 @@ resource "baseten_model" "adopted" {
 resource "baseten_model" "test" {
   name = %[1]q
 
-  push = {
+  pushes = [{
     config_dir  = %[2]q
     environment = "production"
 
@@ -401,7 +399,7 @@ resource "baseten_model" "test" {
     triggers = {
       reason = "acceptance test forced redeploy"
     }
-  }
+  }]
 
   environments = {
     production = {
@@ -415,15 +413,14 @@ resource "baseten_model" "test" {
 }
 `, modelName, sourceDir),
 				ConfigStateChecks: []statecheck.StateCheck{
-					deploymentReplaced.AddStateValue("baseten_model.test", tfjsonpath.New("deployment_id")),
+					deploymentReplaced.AddStateValue("baseten_model.test", accPushPath(0, "deployment_id")),
 				},
 			},
 
 			// Managed back to adopted on the same resource, which no unit test can
 			// prove: Terraform itself rejects an apply that returns a value the
-			// plan did not promise, and deployment_id is Computed, so the prior
-			// value rides into the plan unless the plan nulls it. Pushing nothing
-			// makes this the cheapest step here.
+			// plan did not promise. Pushing nothing makes this the cheapest step
+			// here.
 			{
 				Config: fmt.Sprintf(`
 resource "baseten_model" "test" {
@@ -442,9 +439,7 @@ resource "baseten_model" "test" {
 `, modelName),
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue("baseten_model.test",
-						tfjsonpath.New("push"), knownvalue.Null()),
-					statecheck.ExpectKnownValue("baseten_model.test",
-						tfjsonpath.New("deployment_id"), knownvalue.Null()),
+						tfjsonpath.New("pushes"), knownvalue.Null()),
 					// The model is adopted, not gone: it keeps its identity and the
 					// environment it was managing.
 					statecheck.ExpectKnownValue("baseten_model.test",

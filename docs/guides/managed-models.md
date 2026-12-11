@@ -7,7 +7,7 @@ description: |-
 
 # Managed models
 
-Managed mode adds `push`. Terraform owns the model's source and lifetime: it
+Managed mode adds `pushes`. Terraform owns the model's source and lifetime: it
 creates the model if it does not exist, pushes a new deployment whenever the
 source changes, and can delete the model on destroy once `deletion_protection`
 is off.
@@ -18,7 +18,7 @@ alone, see the [Adopted models](adopted-models) guide.
 ## Create a model
 
 Terraform creates a model by pushing one, because Baseten has no model without a
-deployment. Point `push` at the source with either `config_dir` or `config`.
+deployment. Point the push at the source with either `config_dir` or `config`.
 
 ### From a model directory
 
@@ -30,11 +30,11 @@ needs: `config.yaml`, model code, data files, vendored packages. A
 resource "baseten_model" "qwen_2_5_3b" {
   name = "Qwen-2.5-3B"
 
-  push = {
+  pushes = [{
     config_dir  = "${path.module}/qwen-2.5-3b"
     environment = "production"
     wait        = true
-  }
+  }]
 }
 ```
 
@@ -49,16 +49,17 @@ qwen-2.5-3b/
 
 ### From an inline configuration
 
-`config` takes the same fields as `config.yaml` and needs no directory, for a
-model that is configuration alone. It cannot carry model code, and comments in it
-are not preserved.
+`config` takes the same YAML as `config.yaml` and needs no directory, for a
+model that is configuration alone. It cannot carry model code. Write it with
+`yamlencode`, or as a heredoc to keep comments in what Baseten shows.
+Reformatting it does not push.
 
 ```terraform
 resource "baseten_model" "qwen_2_5_3b" {
   name = "Qwen-2.5-3B"
 
-  push = {
-    config = {
+  pushes = [{
+    config = yamlencode({
       model_metadata = {
         tags = ["openai-compatible"]
       }
@@ -82,11 +83,11 @@ resource "baseten_model" "qwen_2_5_3b" {
       runtime = {
         predict_concurrency = 256
       }
-    }
+    })
 
     environment = "production"
     wait        = true
-  }
+  }]
 }
 ```
 
@@ -95,8 +96,8 @@ apply returns as soon as the deployment is created.
 
 ## What deploys
 
-A push happens when the source changes, or when a `push.triggers` entry changes.
-Everything else in `push` is an argument the next push will use, so editing
+A push happens when the source changes, or when a `triggers` entry changes.
+Everything else in a push is an argument the next push will use, so editing
 `labels` or `deployment_name` deploys nothing. The plan says which it is and
 names the files that changed. See
 [What causes a push](../resources/model#what-causes-a-push).
@@ -104,8 +105,8 @@ names the files that changed. See
 Environment settings are written before the push in the same apply, so a rollout
 uses them.
 
-Promotion stays outside Terraform. `push.environment` chooses where the next
-push lands, but moving an existing deployment between environments has no
+Promotion stays outside Terraform. A push's `environment` chooses where it
+lands, but moving an existing deployment between environments has no
 desired state to hold, so keep using the CLI or the dashboard for it.
 
 ## Tear it down
@@ -124,28 +125,36 @@ Deleting the model cascades to every deployment and environment under it.
 
 ## Take over a model that already exists
 
-Adding `push` to a model Baseten already has, whether it was adopted by Terraform
-or never managed at all, takes over its source without deploying.
+Adding a push to a model Baseten already has, whether it was adopted by
+Terraform or never managed at all, deploys only if nothing is deployed where
+the push points:
+
+- With `environment`, it takes over if that environment already has a
+  deployment, and pushes if the environment is empty or does not exist yet.
+- Without `environment`, the push points at the model as a whole, so it always
+  takes over.
 
 ```terraform
 resource "baseten_model" "qwen_2_5_3b" {
   name = "Qwen-2.5-3B"
 
-  push = {
-    config_dir = "${path.module}/qwen-2.5-3b"
-  }
+  pushes = [{
+    config_dir  = "${path.module}/qwen-2.5-3b"
+    environment = "production"
+  }]
 }
 ```
 
-The first apply pushes nothing. It records the hash of the local source as the
-baseline and leaves the running deployment alone. The next edit pushes. The plan
-says so:
+Taking over pushes nothing on the first apply. It records the hash of the local
+source as the baseline and leaves the running deployment alone. The next edit
+pushes. The plan says so:
 
 ```text
-Warning: Taking over the model's source without pushing
+Warning: Taking over the deployed source without pushing
 
-Terraform recorded the hash of the local source as its starting point and will
-not push.
+The push into environment "production" points where something is already
+deployed, so Terraform recorded the hash of the local source as its starting
+point and will not push.
 ```
 
 ~> **Confirm the source matches what is deployed.** Baseten does not report what
@@ -156,8 +165,8 @@ older code, and it corrects itself on the next edit but silently.
 ### Migrate from the CLI
 
 1. Check out the commit you last pushed.
-1. Write the resource with `push`, pointing `config_dir` at the directory you
-   run `baseten model push` from.
+1. Write the resource with `pushes`, pointing `config_dir` at the directory you
+   run `baseten model push` from, and `environment` at where you push to.
 1. `terraform plan`. It should report taking over, not pushing. Anything else
    means the directory does not match what is deployed.
 1. `terraform apply`.

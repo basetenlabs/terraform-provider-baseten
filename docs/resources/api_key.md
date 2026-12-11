@@ -107,9 +107,9 @@ data "baseten_model" "whisper" {
 resource "baseten_model" "classifier" {
   name = "intent-classifier"
 
-  push = {
+  pushes = [{
     config_dir = "${path.module}/intent-classifier"
-  }
+  }]
 }
 
 # Limited to these two models, so the key cannot invoke anything else in the

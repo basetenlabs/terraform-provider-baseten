@@ -13,35 +13,62 @@ import (
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 func TestModelPushValidateConfig(t *testing.T) {
+	configDir := func(environment string) modelPushModel {
+		push := modelPushModel{ConfigDir: types.StringValue("./whisper")}
+		if environment != "" {
+			push.Environment = types.StringValue(environment)
+		}
+		return push
+	}
+
 	tests := []struct {
 		name      string
-		push      modelPushModel
+		pushes    []modelPushModel
 		wantError string
 	}{
 		{
-			name: "ConfigDirOnly",
-			push: modelPushModel{ConfigDir: types.StringValue("./whisper")},
+			name:   "ConfigDirOnly",
+			pushes: []modelPushModel{configDir("")},
 		},
 		{
-			name: "InlineConfigOnly",
-			push: modelPushModel{Config: testModelConfig(t, "whisper")},
+			name:   "InlineConfigOnly",
+			pushes: []modelPushModel{{Config: testModelConfig(t, "whisper")}},
 		},
 		{
 			name: "BothConflict",
-			push: modelPushModel{
+			pushes: []modelPushModel{{
 				ConfigDir: types.StringValue("./whisper"),
 				Config:    testModelConfig(t, "whisper"),
-			},
+			}},
 			wantError: "not both",
 		},
 		{
 			name:      "NeitherIsMissingConfiguration",
-			push:      modelPushModel{},
+			pushes:    []modelPushModel{{}},
 			wantError: "Missing model configuration",
+		},
+		// An empty list would be a second way of saying adopted.
+		{
+			name:      "EmptyRejected",
+			pushes:    []modelPushModel{},
+			wantError: "at least one entry",
+		},
+		{
+			name:   "SeveralWithDistinctEnvironments",
+			pushes: []modelPushModel{configDir("production"), configDir("staging")},
+		},
+		{
+			name:      "SeveralNeedEnvironments",
+			pushes:    []modelPushModel{configDir("production"), configDir("")},
+			wantError: "Missing push environment",
+		},
+		{
+			name:      "SeveralWithSameEnvironment",
+			pushes:    []modelPushModel{configDir("production"), configDir("production")},
+			wantError: "Duplicate push environment",
 		},
 	}
 
@@ -49,8 +76,8 @@ func TestModelPushValidateConfig(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			r, _, modelSchema := testModelResource(t, nil)
 			config := tfsdk.Config{Schema: modelSchema, Raw: testModelValue(t, modelSchema, modelResourceModel{
-				Name: types.StringValue("whisper"),
-				Push: testModelPushObject(t, test.push),
+				Name:   types.StringValue("whisper"),
+				Pushes: testModelPushes(t, test.pushes...),
 			})}
 
 			resp := &fwresource.ValidateConfigResponse{}
@@ -97,7 +124,7 @@ func TestModelPushSourceHashesDirectory(t *testing.T) {
 
 	source, diags := modelPushResolveSource(t.Context(), modelPushModel{
 		ConfigDir: types.StringValue(dir),
-	}, "whisper")
+	}, "whisper", modelPushesPath(0))
 	if diags.HasError() {
 		t.Fatalf("resolving source: %v", diags)
 	}
@@ -144,14 +171,14 @@ func TestModelPushSourceHashesDirectory(t *testing.T) {
 // push, and the synthesized directory has to hold what the push builds from.
 func TestModelPushSourceHashesInlineConfig(t *testing.T) {
 	first, diags := modelPushResolveSource(t.Context(),
-		modelPushModel{Config: testModelConfig(t, "whisper")}, "whisper")
+		modelPushModel{Config: testModelConfig(t, "whisper")}, "whisper", modelPushesPath(0))
 	if diags.HasError() {
 		t.Fatalf("resolving first source: %v", diags)
 	}
 	defer first.Close()
 
 	second, diags := modelPushResolveSource(t.Context(),
-		modelPushModel{Config: testModelConfig(t, "whisper")}, "whisper")
+		modelPushModel{Config: testModelConfig(t, "whisper")}, "whisper", modelPushesPath(0))
 	if diags.HasError() {
 		t.Fatalf("resolving second source: %v", diags)
 	}
@@ -170,8 +197,29 @@ func TestModelPushSourceHashesInlineConfig(t *testing.T) {
 			firstHashes.OverallHash(), secondHashes.OverallHash())
 	}
 
+	// The same configuration written differently, with a comment, is not a
+	// change, but the text is kept as written for Baseten to show.
+	reformattedText := "# tuned for throughput\n{\"model_name\": \"whisper\"}\n"
+	reformatted, diags := modelPushResolveSource(t.Context(),
+		modelPushModel{Config: types.StringValue(reformattedText)}, "whisper", modelPushesPath(0))
+	if diags.HasError() {
+		t.Fatalf("resolving reformatted source: %v", diags)
+	}
+	defer reformatted.Close()
+	reformattedHashes, err := reformatted.Hashes(t.Context())
+	if err != nil {
+		t.Fatalf("hashing reformatted source: %v", err)
+	}
+	if reformattedHashes.OverallHash() != firstHashes.OverallHash() {
+		t.Errorf("got hashes %q and %q for a reformatted configuration, want them equal",
+			reformattedHashes.OverallHash(), firstHashes.OverallHash())
+	}
+	if reformatted.options.RawConfig != reformattedText {
+		t.Errorf("got raw config %q, want the text as written %q", reformatted.options.RawConfig, reformattedText)
+	}
+
 	changed, diags := modelPushResolveSource(t.Context(),
-		modelPushModel{Config: testModelConfig(t, "whisper-v2")}, "whisper-v2")
+		modelPushModel{Config: testModelConfig(t, "whisper-v2")}, "whisper-v2", modelPushesPath(0))
 	if diags.HasError() {
 		t.Fatalf("resolving changed source: %v", diags)
 	}
@@ -203,14 +251,14 @@ func TestModelPushInlineAndDirectorySourcesDiffer(t *testing.T) {
 	dir := testModelDir(t, map[string]string{"config.yaml": "model_name: whisper\n"})
 
 	directorySource, diags := modelPushResolveSource(t.Context(),
-		modelPushModel{ConfigDir: types.StringValue(dir)}, "whisper")
+		modelPushModel{ConfigDir: types.StringValue(dir)}, "whisper", modelPushesPath(0))
 	if diags.HasError() {
 		t.Fatalf("resolving directory source: %v", diags)
 	}
 	defer directorySource.Close()
 
 	inlineSource, diags := modelPushResolveSource(t.Context(),
-		modelPushModel{Config: testModelConfig(t, "whisper")}, "whisper")
+		modelPushModel{Config: testModelConfig(t, "whisper")}, "whisper", modelPushesPath(0))
 	if diags.HasError() {
 		t.Fatalf("resolving inline source: %v", diags)
 	}
@@ -244,7 +292,7 @@ func TestModelPushInlineAndDirectorySourcesDiffer(t *testing.T) {
 // left behind, since one is written on every plan that hashes an inline config.
 func TestModelPushInlineSourceCleansUp(t *testing.T) {
 	source, diags := modelPushResolveSource(t.Context(),
-		modelPushModel{Config: testModelConfig(t, "whisper")}, "whisper")
+		modelPushModel{Config: testModelConfig(t, "whisper")}, "whisper", modelPushesPath(0))
 	if diags.HasError() {
 		t.Fatalf("resolving source: %v", diags)
 	}
@@ -259,12 +307,9 @@ func TestModelPushInlineSourceCleansUp(t *testing.T) {
 // TestModelPushInlineConfigTakesModelName covers model_name being filled in from
 // the resource, so an inline configuration never has to repeat it.
 func TestModelPushInlineConfigTakesModelName(t *testing.T) {
-	config := types.DynamicValue(types.ObjectValueMust(
-		map[string]attr.Type{"python_version": types.StringType},
-		map[string]attr.Value{"python_version": types.StringValue("py311")},
-	))
+	config := types.StringValue("python_version: py311\n")
 
-	source, diags := modelPushResolveSource(t.Context(), modelPushModel{Config: config}, "whisper")
+	source, diags := modelPushResolveSource(t.Context(), modelPushModel{Config: config}, "whisper", modelPushesPath(0))
 	if diags.HasError() {
 		t.Fatalf("resolving source: %v", diags)
 	}
@@ -279,7 +324,7 @@ func TestModelPushInlineConfigTakesModelName(t *testing.T) {
 // a configuration naming a different model is an error, not a silent rename.
 func TestModelPushRejectsDisagreeingModelName(t *testing.T) {
 	_, diags := modelPushResolveSource(t.Context(),
-		modelPushModel{Config: testModelConfig(t, "something-else")}, "whisper")
+		modelPushModel{Config: testModelConfig(t, "something-else")}, "whisper", modelPushesPath(0))
 
 	if !diags.HasError() {
 		t.Fatal("got no error for a disagreeing model_name, want one")
@@ -398,14 +443,14 @@ func TestModelPushDeferredChanges(t *testing.T) {
 		Labels:      types.MapNull(types.StringType),
 	}
 	planned := modelPushModel{
-		Environment:    types.StringValue("staging"),
+		Environment:    types.StringValue("production"),
 		DeploymentName: types.StringValue("v2"),
 		Labels:         types.MapNull(types.StringType),
 		Region:         types.StringValue("eu"),
 	}
 
 	got := modelPushDeferredChanges(planned, prior)
-	want := []string{"deployment_name", "environment", "region"}
+	want := []string{"deployment_name", "region"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("got deferred %v, want %v", got, want)
 	}
@@ -437,104 +482,6 @@ func TestModelPushDeploying(t *testing.T) {
 		if modelPushDeploying(status) {
 			t.Errorf("got still deploying for %s, want settled", status)
 		}
-	}
-}
-
-func TestModelPushValueToGo(t *testing.T) {
-	tests := []struct {
-		name  string
-		value tftypes.Value
-		want  any
-	}{
-		{name: "String", value: tftypes.NewValue(tftypes.String, "whisper"), want: "whisper"},
-		{name: "Bool", value: tftypes.NewValue(tftypes.Bool, true), want: true},
-		// Whole numbers stay whole so a replica count serializes as 3, not 3.0.
-		{name: "WholeNumber", value: tftypes.NewValue(tftypes.Number, 3), want: int64(3)},
-		{name: "FractionalNumber", value: tftypes.NewValue(tftypes.Number, 1.5), want: 1.5},
-		{name: "Null", value: tftypes.NewValue(tftypes.String, nil), want: nil},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got, err := modelPushValueToGo(test.value, tftypes.NewAttributePath())
-			if err != nil {
-				t.Fatalf("converting: %v", err)
-			}
-			if got != test.want {
-				t.Errorf("got %#v, want %#v", got, test.want)
-			}
-		})
-	}
-}
-
-// TestModelPushValueToGoNested covers the collection cases together, since a
-// config is nested objects and lists all the way down.
-func TestModelPushValueToGoNested(t *testing.T) {
-	listType := tftypes.List{ElementType: tftypes.String}
-	objectType := tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"model_name":            tftypes.String,
-		"external_package_dirs": listType,
-		"resources": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-			"accelerator": tftypes.String,
-			"count":       tftypes.Number,
-		}},
-	}}
-
-	value := tftypes.NewValue(objectType, map[string]tftypes.Value{
-		"model_name": tftypes.NewValue(tftypes.String, "whisper"),
-		"external_package_dirs": tftypes.NewValue(listType, []tftypes.Value{
-			tftypes.NewValue(tftypes.String, "../shared"),
-			tftypes.NewValue(tftypes.String, "../common"),
-		}),
-		"resources": tftypes.NewValue(objectType.AttributeTypes["resources"], map[string]tftypes.Value{
-			"accelerator": tftypes.NewValue(tftypes.String, "A10G"),
-			"count":       tftypes.NewValue(tftypes.Number, 2),
-		}),
-	})
-
-	got, err := modelPushValueToGo(value, tftypes.NewAttributePath())
-	if err != nil {
-		t.Fatalf("converting: %v", err)
-	}
-	fields, ok := got.(map[string]any)
-	if !ok {
-		t.Fatalf("got %T, want map[string]any", got)
-	}
-	if fields["model_name"] != "whisper" {
-		t.Errorf("got model_name %v, want whisper", fields["model_name"])
-	}
-	// List order is meaningful and has to survive, unlike mapping key order.
-	dirs, ok := fields["external_package_dirs"].([]any)
-	if !ok || len(dirs) != 2 || dirs[0] != "../shared" || dirs[1] != "../common" {
-		t.Errorf("got external_package_dirs %#v, want [../shared ../common] in order", fields["external_package_dirs"])
-	}
-	resources, ok := fields["resources"].(map[string]any)
-	if !ok {
-		t.Fatalf("got resources %T, want map[string]any", fields["resources"])
-	}
-	if resources["count"] != int64(2) {
-		t.Errorf("got resources.count %#v, want int64(2)", resources["count"])
-	}
-}
-
-// TestModelPushValueToGoRejectsUnknown covers a push never being attempted with
-// an unresolved configuration, and the error naming the offending key.
-func TestModelPushValueToGoRejectsUnknown(t *testing.T) {
-	objectType := tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"model_name":     tftypes.String,
-		"python_version": tftypes.String,
-	}}
-	value := tftypes.NewValue(objectType, map[string]tftypes.Value{
-		"model_name":     tftypes.NewValue(tftypes.String, "whisper"),
-		"python_version": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
-	})
-
-	_, err := modelPushValueToGo(value, tftypes.NewAttributePath())
-	if err == nil {
-		t.Fatal("got no error for an unknown value, want one")
-	}
-	if !strings.Contains(err.Error(), "python_version") {
-		t.Errorf("got error %q, want it to name python_version", err)
 	}
 }
 
@@ -599,34 +546,46 @@ func testModelDir(t *testing.T, files map[string]string) string {
 }
 
 // testModelConfig is a minimal inline configuration naming a model.
-func testModelConfig(t *testing.T, modelName string) types.Dynamic {
+func testModelConfig(t *testing.T, modelName string) types.String {
 	t.Helper()
 
-	return types.DynamicValue(types.ObjectValueMust(
-		map[string]attr.Type{"model_name": types.StringType},
-		map[string]attr.Value{"model_name": types.StringValue(modelName)},
-	))
+	return types.StringValue("model_name: " + modelName + "\n")
 }
 
-// testModelPushObject renders a push model as the object the schema carries,
+// testModelPushes renders push models as the list the schema carries,
 // defaulting unset collections to typed nulls so they can convert.
-func testModelPushObject(t *testing.T, push modelPushModel) types.Object {
+func testModelPushes(t *testing.T, pushes ...modelPushModel) types.List {
 	t.Helper()
 
-	if push.Triggers.ElementType(t.Context()) == nil {
-		push.Triggers = types.MapNull(types.StringType)
+	for index := range pushes {
+		push := &pushes[index]
+		if push.Triggers.ElementType(t.Context()) == nil {
+			push.Triggers = types.MapNull(types.StringType)
+		}
+		if push.Labels.ElementType(t.Context()) == nil {
+			push.Labels = types.MapNull(types.StringType)
+		}
+		if len(push.PromotionOverride.AttributeTypes(t.Context())) == 0 {
+			push.PromotionOverride = types.ObjectNull(attrTypesOf(modelPromotionSchemaAttributes(false)))
+		}
 	}
-	if push.Labels.ElementType(t.Context()) == nil {
-		push.Labels = types.MapNull(types.StringType)
-	}
-	if len(push.PromotionOverride.AttributeTypes(t.Context())) == 0 {
-		push.PromotionOverride = types.ObjectNull(attrTypesOf(modelPromotionSchemaAttributes(false)))
-	}
-	object, diags := types.ObjectValueFrom(t.Context(), modelPushObjectType().AttrTypes, &push)
+	list, diags := types.ListValueFrom(t.Context(), modelPushObjectType(), pushes)
 	if diags.HasError() {
-		t.Fatalf("building push object: %v", diags)
+		t.Fatalf("building pushes: %v", diags)
 	}
-	return object
+	return list
+}
+
+// testModelPushEntries reads pushes back out of a model, failing the test on
+// a conversion error.
+func testModelPushEntries(t *testing.T, model modelResourceModel) []modelPushModel {
+	t.Helper()
+
+	entries, diags := modelPushEntries(t.Context(), model.Pushes)
+	if diags.HasError() {
+		t.Fatalf("reading pushes: %v", diags)
+	}
+	return entries
 }
 
 // testModelPushOptions reads a model directory the way a push would.
