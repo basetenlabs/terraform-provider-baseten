@@ -117,6 +117,20 @@ func TestModelAutoscalingSchedulesUpdateKeepsUnconfiguredSchedules(t *testing.T)
 	}
 }
 
+// Baseten accepts a timezone on an environment with no schedules but stores
+// nothing, so it is rejected rather than diffing forever.
+func TestModelAutoscalingSchedulesUpdateTimezoneWithoutSchedules(t *testing.T) {
+	planned := testModelObject(t, modelAutoscalingSchedulesSchemaAttributes(), &modelAutoscalingSchedulesModel{
+		Timezone:  types.StringValue("Europe/Berlin"),
+		Schedules: types.MapUnknown(modelAutoscalingScheduleObjectType()),
+	})
+
+	_, diags := modelAutoscalingSchedulesUpdate(t.Context(), planned, &managementapi.EnvironmentAutoscalingSchedules{})
+	if len(diags.Errors()) != 1 || diags.Errors()[0].Summary() != "Timezone without schedules" {
+		t.Errorf("got diagnostics %v, want one %q error", diags, "Timezone without schedules")
+	}
+}
+
 func TestModelValidateAutoscalingSchedules(t *testing.T) {
 	missingMinute := testDailySchedule(t, 2)
 	missingMinute.StartMinute = types.Int64Null()
@@ -175,6 +189,21 @@ func TestModelValidateAutoscalingSchedules(t *testing.T) {
 				t.Errorf("got diagnostics %v, want one %q error", diags, tc.wantError)
 			}
 		})
+	}
+}
+
+// Omitted schedules keep the ones at Baseten, so a timezone alone is valid until
+// apply shows whether any exist.
+func TestModelValidateAutoscalingSchedulesTimezoneOnly(t *testing.T) {
+	object := testModelObject(t, modelAutoscalingSchedulesSchemaAttributes(), &modelAutoscalingSchedulesModel{
+		Timezone:  types.StringValue("Europe/Berlin"),
+		Schedules: types.MapNull(modelAutoscalingScheduleObjectType()),
+	})
+
+	var diags diag.Diagnostics
+	modelValidateAutoscalingSchedules(t.Context(), "production", object, &diags)
+	if diags.HasError() {
+		t.Errorf("got diagnostics %v, want none", diags)
 	}
 }
 

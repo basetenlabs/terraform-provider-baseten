@@ -1408,10 +1408,10 @@ func TestModelResourceReadForgetsDeletedModel(t *testing.T) {
 
 // Baseten reports one-time schedule times in UTC, so a configured offset has to
 // survive a refresh while the instant is unchanged, or every plan would diff. A
-// moved instant is still drift. An empty schedules map reads back as null and
-// has to survive too.
+// moved instant is still drift. Fractional seconds are part of the instant. An
+// empty schedules map reads back as null and has to survive too.
 func TestModelResourceReadKeepsScheduleSpelling(t *testing.T) {
-	sameStart := time.Date(2027, 1, 2, 8, 4, 5, 0, time.UTC)
+	sameStart := time.Date(2027, 1, 2, 8, 4, 5, 123456000, time.UTC)
 	movedStart := time.Date(2027, 2, 1, 6, 0, 0, 0, time.UTC)
 	apiSchedule := func(id, name string, startAt time.Time) managementapi.EnvironmentAutoscalingSchedules_Schedules_Item {
 		var item managementapi.EnvironmentAutoscalingSchedules_Schedules_Item
@@ -1466,7 +1466,7 @@ func TestModelResourceReadKeepsScheduleSpelling(t *testing.T) {
 	}
 	productionSchedules, diags := types.MapValueFrom(t.Context(), modelAutoscalingScheduleObjectType(),
 		map[string]modelAutoscalingScheduleModel{
-			"launch": stateSchedule("2027-01-02T03:04:05-05:00", "2027-01-02T05:04:05-05:00"),
+			"launch": stateSchedule("2027-01-02T03:04:05.123456-05:00", "2027-01-02T05:04:05.123456-05:00"),
 			"moved":  stateSchedule("2027-02-01T00:00:00-05:00", "2027-02-01T02:00:00-05:00"),
 		})
 	if diags.HasError() {
@@ -1524,10 +1524,10 @@ func TestModelResourceReadKeepsScheduleSpelling(t *testing.T) {
 	}
 
 	_, productionItems := readSchedules("production")
-	if got, want := productionItems["launch"].StartAt.ValueString(), "2027-01-02T03:04:05-05:00"; got != want {
+	if got, want := productionItems["launch"].StartAt.ValueString(), "2027-01-02T03:04:05.123456-05:00"; got != want {
 		t.Errorf("got launch start_at %q, want the configured spelling %q", got, want)
 	}
-	if got, want := productionItems["launch"].EndAt.ValueString(), "2027-01-02T05:04:05-05:00"; got != want {
+	if got, want := productionItems["launch"].EndAt.ValueString(), "2027-01-02T05:04:05.123456-05:00"; got != want {
 		t.Errorf("got launch end_at %q, want the configured spelling %q", got, want)
 	}
 	if got, want := productionItems["moved"].StartAt.ValueString(), "2027-02-01T06:00:00Z"; got != want {

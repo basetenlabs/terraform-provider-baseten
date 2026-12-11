@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"time"
 
 	"github.com/basetenlabs/baseten-go/client/managementapi"
 	"github.com/hashicorp/terraform-plugin-framework-timetypes/timetypes"
@@ -228,8 +229,9 @@ func modelAutoscalingScheduleFromAPI(
 		}
 		name, id, settings = oneTime.Name, oneTime.Id, oneTime.AutoscalingSettings
 		schedule.Enabled = types.BoolValue(oneTime.Enabled)
-		schedule.StartAt = timetypes.NewRFC3339TimeValue(oneTime.StartAt)
-		schedule.EndAt = timetypes.NewRFC3339TimeValue(oneTime.EndAt)
+		// NewRFC3339TimeValue drops fractional seconds, which Baseten keeps.
+		schedule.StartAt = timetypes.NewRFC3339ValueMust(oneTime.StartAt.Format(time.RFC3339Nano))
+		schedule.EndAt = timetypes.NewRFC3339ValueMust(oneTime.EndAt.Format(time.RFC3339Nano))
 	} else {
 		recurring, err := item.AsAutoscalingSchedule()
 		if err != nil {
@@ -434,6 +436,14 @@ func modelAutoscalingSchedulesUpdate(
 		update.DeleteSchedules = &deletes
 	}
 
+	// Baseten accepts a timezone with no schedules but stores nothing, which would
+	// diff forever.
+	if modelIsSet(settings.Timezone) && !modelIsSet(settings.Schedules) && len(currentByName) == 0 {
+		diags.AddError("Timezone without schedules",
+			"Baseten stores the timezone on each schedule, so it cannot be set on an environment with no "+
+				"schedules. Add a schedule or remove the timezone.")
+		return nil, diags
+	}
 	if modelIsSet(settings.Timezone) && (currentTimezone == nil || *currentTimezone != settings.Timezone.ValueString()) {
 		timezone := settings.Timezone.ValueString()
 		update.Timezone = managementapi.NewOptional(&timezone)
@@ -448,9 +458,9 @@ func modelAutoscalingSchedulesUpdate(
 // modelValidateAutoscalingSchedules checks what Baseten cannot see once the
 // request is built: a recurring schedule's minutes are plain integers on the
 // wire, so a missing one would be sent as 0 and read back as a perpetual diff,
-// and fields from the other cadence would be dropped silently. A timezone with no
-// schedules is rejected too, since Baseten stores it on each schedule and would
-// lose it.
+// and fields from the other cadence would be dropped silently. A timezone with an
+// empty schedules map is rejected too, since Baseten stores it on each schedule
+// and would lose it.
 func modelValidateAutoscalingSchedules(
 	ctx context.Context,
 	environmentName string,
@@ -466,7 +476,8 @@ func modelValidateAutoscalingSchedules(
 	}
 	at := path.Root("environments").AtMapKey(environmentName).AtName("autoscaling_schedules")
 
-	if modelIsSet(settings.Timezone) && !settings.Schedules.IsUnknown() && len(settings.Schedules.Elements()) == 0 {
+	// Omitted schedules keep the ones at Baseten, so that case is checked on apply.
+	if modelIsSet(settings.Timezone) && modelIsSet(settings.Schedules) && len(settings.Schedules.Elements()) == 0 {
 		diags.AddAttributeError(at.AtName("timezone"), "Timezone without schedules",
 			"Baseten stores the timezone on each schedule, so it cannot be set on an environment with no "+
 				"schedules. Add a schedule or remove the timezone.")
