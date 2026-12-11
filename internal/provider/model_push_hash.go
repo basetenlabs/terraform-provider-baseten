@@ -34,7 +34,11 @@ type modelPushPrivateState interface {
 // state written during ModifyPlan is persisted only if an apply follows, so a
 // no-op plan discards it; anything load-bearing would silently stop working the
 // first time nothing else changed. The source_hash attribute is the baseline.
-const modelPushHashesKey = "push_source_hashes"
+//
+// Each entry of pushes has its own inventory, keyed by what identifies the entry.
+func modelPushHashesKey(push modelPushModel) string {
+	return "push_source_hashes:" + modelPushKey(push)
+}
 
 // modelPushInlineConfigLabel stands in for an inline configuration in the hash
 // inventory. It is deliberately not config.yaml, the file the inline config is
@@ -162,8 +166,8 @@ func modelPushJoinPaths(paths []string) string {
 // modelPushReadHashes loads the inventory from private state. A missing or
 // undecodable inventory is not an error: it only costs the file names in the
 // change warning, so it reports absence rather than failing the plan.
-func modelPushReadHashes(ctx context.Context, private modelPushPrivateState) (modelPushHashes, bool) {
-	raw, diags := private.GetKey(ctx, modelPushHashesKey)
+func modelPushReadHashes(ctx context.Context, private modelPushPrivateState, key string) (modelPushHashes, bool) {
+	raw, diags := private.GetKey(ctx, key)
 	if diags.HasError() || raw == nil {
 		return modelPushHashes{}, false
 	}
@@ -178,7 +182,7 @@ func modelPushReadHashes(ctx context.Context, private modelPushPrivateState) (mo
 // entirely when it is too large to belong there. Failures are swallowed for the
 // same reason reads tolerate absence: the inventory is diagnostic, and losing it
 // must not fail an apply.
-func modelPushWriteHashes(ctx context.Context, private modelPushPrivateState, hashes modelPushHashes) {
+func modelPushWriteHashes(ctx context.Context, private modelPushPrivateState, key string, hashes modelPushHashes) {
 	if len(hashes.Files) > modelPushMaxHashesStored {
 		return
 	}
@@ -186,5 +190,5 @@ func modelPushWriteHashes(ctx context.Context, private modelPushPrivateState, ha
 	if err != nil {
 		return
 	}
-	_ = private.SetKey(ctx, modelPushHashesKey, raw)
+	_ = private.SetKey(ctx, key, raw)
 }

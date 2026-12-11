@@ -8,7 +8,7 @@ description: |-
 
 # Adopted models
 
-Adopted mode leaves `push` out. The model has to already exist, from
+Adopted mode leaves `pushes` out. The model has to already exist, from
 `baseten model push` or the dashboard, and Terraform manages only the
 environments the configuration names. Nothing is created, nothing is deployed,
 and a destroy forgets the model rather than deleting it.

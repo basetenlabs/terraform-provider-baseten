@@ -42,21 +42,21 @@ resources:
 
 ### Managed, from an inline configuration
 
-Models built from configuration alone need no directory. Inline `config` cannot
-carry model code, and comments in it are not preserved.
+Models built from configuration alone need no directory. Inline `config` is YAML
+and cannot carry model code.
 
 {{ tffile "examples/resources/baseten_model/resource-managed-inline.tf" }}
 
 ## What causes a push
 
-Managed mode only. An adopted model has no `push` block, so Terraform never
-deploys to it and nothing in this section applies.
+Managed mode only. An adopted model has no `pushes`, so Terraform never deploys
+to it and nothing in this section applies.
 
 A push happens when the source changes, or when a `triggers` entry changes.
-Nothing else in `push` deploys anything.
+Nothing else in a push deploys anything.
 
 ```terraform
-push = {
+pushes = [{
   # Pushes. source_hash is computed from the files this uploads, so editing
   # model/model.py deploys on the next apply.
   config_dir = "${path.module}/phi-3-mini"
@@ -69,25 +69,28 @@ push = {
 
   # None of these push. They apply to the next push, the way a flag applies to
   # the push you are running rather than to the deployment already serving.
-  environment            = "staging"
   deployment_name        = "release-2026-08-01"
   labels                 = { team = "search" }
   wait                   = true
   deploy_timeout_minutes = 45
-}
+}]
 ```
 
 The plan says which of the two happened and names the files that changed. It
 also warns when one of the deferred attributes changed with no push to carry it.
 
+A push that is new, including one whose `environment` changed, follows the
+[takeover rule](../guides/managed-models#take-over-a-model-that-already-exists)
+instead: it deploys only if nothing is deployed where it points.
+
 Hashing reads every uploaded file on every plan. On a directory big enough for
 that to hurt, set `source_hash` yourself and the directory is not read:
 
 ```terraform
-push = {
+pushes = [{
   config_dir  = "${path.module}/phi-3-mini"
   source_hash = var.git_commit_sha
-}
+}]
 ```
 
 Any value that changes when the source does will do. This replaces how the
@@ -115,7 +118,7 @@ environments = {
   reset a setting to its default, so deleting a line does nothing and the plan
   warns when a value in state stops being configured.
 - Settings are written to the environment directly when the apply makes them,
-  except in an environment the apply pushes into through `push.environment`.
+  except in an environment the apply pushes into through a push's `environment`.
   There `autoscaling`, `request_backpressure` and `autoscaling_schedules` go with
   the push: the new deployment starts with them, and the environment takes them
   when the promotion completes, not when `wait` returns. Until then a plan shows
@@ -127,8 +130,8 @@ environments = {
   `promotion_settings_override` and written after.
 - A push into an environment named here creates it if the model does not have
   it yet, which is how the apply that creates a model can push straight into
-  `staging`. Every model has production, so a push with `push.environment`
-  unset or set to `production` works with or without a `production` entry,
+  `staging`. Every model has production, so a push with `environment` unset or
+  set to `production` works with or without a `production` entry,
   which is there only to manage its settings. Any other environment has to be
   named here or already exist, or the push fails.
 
@@ -136,7 +139,7 @@ environments = {
 
 ```terraform
 resource "baseten_model" "phi_3_mini" {
-  push = {
+  pushes = [{
     config_dir = "${path.module}/phi-3-mini"
 
     # Block until the deployment is active, failing the apply if it is not.
@@ -144,9 +147,9 @@ resource "baseten_model" "phi_3_mini" {
 
     # How long Baseten allows the deploy itself to take.
     deploy_timeout_minutes = 45
-  }
+  }]
 
-  # How long Terraform waits. Defaults to 30 minutes.
+  # How long Terraform waits, for the whole apply. Defaults to 30 minutes.
   timeouts {
     create = "45m"
     update = "45m"
