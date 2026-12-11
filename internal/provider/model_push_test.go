@@ -65,6 +65,15 @@ func TestModelPushValidateConfig(t *testing.T) {
 			pushes:    []modelPushModel{configDir("production"), configDir("")},
 			wantError: "Missing push environment",
 		},
+		// Empty would be a second way of saying no environment.
+		{
+			name: "EmptyEnvironmentRejected",
+			pushes: []modelPushModel{{
+				ConfigDir:   types.StringValue("./whisper"),
+				Environment: types.StringValue(""),
+			}},
+			wantError: "Empty push environment",
+		},
 		{
 			name:      "SeveralWithSameEnvironment",
 			pushes:    []modelPushModel{configDir("production"), configDir("production")},

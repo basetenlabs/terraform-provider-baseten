@@ -121,6 +121,164 @@ func TestModelResourceModifyPlanFirstPushRule(t *testing.T) {
 	}
 }
 
+// An entry not known yet, such as one taken from a module output that is still
+// unresolved, is left for Terraform to check again once it is: validation does
+// not read it as an entry with no source, and the plan makes no decisions.
+func TestModelResourceUnknownPushEntry(t *testing.T) {
+	r, fake, modelSchema := testModelResource(t, nil)
+
+	known := testModelPushes(t, modelPushModel{
+		ConfigDir:   types.StringValue("./production"),
+		SourceHash:  types.StringValue("hash-production"),
+		Environment: types.StringValue("production"),
+	}).Elements()
+	pushes, diags := types.ListValue(modelPushObjectType(), append(known, types.ObjectUnknown(modelPushObjectType().AttrTypes)))
+	if diags.HasError() {
+		t.Fatalf("building pushes: %v", diags)
+	}
+	configuredValue := testModelValue(t, modelSchema, modelResourceModel{
+		Name:                          types.StringValue("whisper"),
+		DeletionProtection:            types.BoolValue(true),
+		EnvironmentDeletionProtection: types.BoolValue(true),
+		Pushes:                        pushes,
+	})
+	config := tfsdk.Config{Schema: modelSchema, Raw: configuredValue}
+
+	validateResp := &fwresource.ValidateConfigResponse{}
+	r.ValidateConfig(t.Context(), fwresource.ValidateConfigRequest{Config: config}, validateResp)
+	if validateResp.Diagnostics.HasError() {
+		t.Errorf("got validation errors %v, want none for an entry not known yet", validateResp.Diagnostics)
+	}
+
+	state := tfsdk.State{Schema: modelSchema, Raw: testModelValue(t, modelSchema, modelResourceModel{
+		ID:                            types.StringValue("model-1"),
+		Name:                          types.StringValue("whisper"),
+		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
+		DeletionProtection:            types.BoolValue(true),
+		EnvironmentDeletionProtection: types.BoolValue(true),
+	})}
+	planResp := &fwresource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: modelSchema, Raw: configuredValue}}
+	r.ModifyPlan(t.Context(), fwresource.ModifyPlanRequest{
+		Config: config,
+		Plan:   tfsdk.Plan{Schema: modelSchema, Raw: configuredValue},
+		State:  state,
+	}, planResp)
+	if planResp.Diagnostics.HasError() {
+		t.Errorf("got plan errors %v, want none for an entry not known yet", planResp.Diagnostics)
+	}
+	if len(fake.requests) != 0 {
+		t.Errorf("got requests %v, want none until every entry is known", fake.requests)
+	}
+}
+
+// A create whose first push made the model and a later push failed records
+// nothing, since Terraform would taint a recorded resource and replace it,
+// which can delete the model. The retry finds the model instead, takes over the
+// environment the first push landed in, and pushes only what never did.
+func TestModelResourceCreatePartialFailureRecovers(t *testing.T) {
+	dir := testModelDir(t, map[string]string{"config.yaml": "model_name: whisper\n"})
+	// No config.yaml, so the staging push fails before reaching Baseten.
+	brokenDir := t.TempDir()
+	model := managementapi.Model{
+		Id: "model-1", Name: "whisper", TeamName: "Default Team", CreatedAt: testTimestamp(t),
+	}
+	production := testAPIEnvironment(t, "production", 0)
+	production.CurrentDeployment = &managementapi.Deployment{Id: "deployment-production"}
+	staging := testAPIEnvironment(t, "staging", 0)
+
+	var fake *fakeAPI
+	createRoute := "/v1/models"
+	pushRoute := "/v1/models/model-1/deployments"
+	r, apiFake, modelSchema := testModelResource(t, map[string]any{
+		// The model exists once the first push created it.
+		"GET /v1/models": func() any {
+			if len(fake.requestsTo("POST", createRoute)) == 0 {
+				return managementapi.Models{}
+			}
+			return managementapi.Models{Models: []managementapi.Model{model}}
+		},
+		"POST /v1/prepare_model_upload": managementapi.PrepareModelUploadResponse{},
+		"POST " + createRoute: managementapi.CreatedModelDeployment{Model: model, Deployment: managementapi.Deployment{
+			Id: "deployment-production", ModelId: "model-1", CreatedAt: testTimestamp(t),
+			Status: managementapi.DeploymentStatus_BUILDING,
+		}},
+		"POST " + pushRoute: managementapi.CreatedModelDeployment{Model: model, Deployment: managementapi.Deployment{
+			Id: "deployment-staging", ModelId: "model-1", CreatedAt: testTimestamp(t),
+			Status: managementapi.DeploymentStatus_BUILDING,
+		}},
+		// production serves the first push, and staging exists only once a push
+		// into it reached Baseten.
+		"GET /v1/models/model-1/environments": func() any {
+			environments := []managementapi.Environment{production}
+			if len(fake.requestsTo("POST", pushRoute)) > 0 {
+				environments = append(environments, staging)
+			}
+			return managementapi.Environments{Environments: environments}
+		},
+	})
+	fake = apiFake
+
+	planFor := func(stagingDir string) tfsdk.Plan {
+		return tfsdk.Plan{Schema: modelSchema, Raw: testModelPlanValue(t, modelSchema, modelResourceModel{
+			Name:                          types.StringValue("whisper"),
+			DeletionProtection:            types.BoolValue(true),
+			EnvironmentDeletionProtection: types.BoolValue(true),
+			Environments:                  testModelPlanEnvironments(t, map[string]modelEnvironmentModel{"staging": {}}),
+			Pushes: testModelPushes(t,
+				modelPushModel{
+					ConfigDir:   types.StringValue(dir),
+					SourceHash:  types.StringValue("hash-production"),
+					Environment: types.StringValue("production"),
+				},
+				modelPushModel{
+					ConfigDir:   types.StringValue(stagingDir),
+					SourceHash:  types.StringValue("hash-staging"),
+					Environment: types.StringValue("staging"),
+				},
+			),
+		})}
+	}
+
+	failed := &fwresource.CreateResponse{State: tfsdk.State{Schema: modelSchema}}
+	r.Create(t.Context(), fwresource.CreateRequest{Plan: planFor(brokenDir)}, failed)
+	if !failed.Diagnostics.HasError() {
+		t.Fatal("got no error for a create whose staging push failed, want one")
+	}
+	if !failed.State.Raw.IsNull() {
+		t.Fatal("got state recorded for a failed create, want none: Terraform would taint and replace it")
+	}
+	if creates := fake.requestsTo("POST", createRoute); len(creates) != 1 {
+		t.Fatalf("got %d model creates, want 1: the first push created the model", len(creates))
+	}
+
+	// The retry, with the staging source fixed.
+	retried := &fwresource.CreateResponse{State: tfsdk.State{Schema: modelSchema}}
+	r.Create(t.Context(), fwresource.CreateRequest{Plan: planFor(dir)}, retried)
+	if retried.Diagnostics.HasError() {
+		t.Fatalf("got diagnostics %v on the retry, want none", retried.Diagnostics)
+	}
+	if creates := fake.requestsTo("POST", createRoute); len(creates) != 1 {
+		t.Errorf("got %d model creates, want still 1: the retry takes the model over", len(creates))
+	}
+	pushes := fake.requestsTo("POST", pushRoute)
+	if len(pushes) != 1 || !strings.Contains(pushes[0].Body, `"environment_name":"staging"`) {
+		t.Fatalf("got pushes %v, want only the staging push that never landed", pushes)
+	}
+
+	var got modelResourceModel
+	if diags := retried.State.Get(t.Context(), &got); diags.HasError() {
+		t.Fatalf("reading resulting state: %v", diags)
+	}
+	gotPushes := testModelPushEntries(t, got)
+	// production was taken over, so Terraform has pushed nothing there yet.
+	if !gotPushes[0].DeploymentID.IsNull() {
+		t.Errorf("got production deployment_id %v, want null for a takeover", gotPushes[0].DeploymentID)
+	}
+	if got := gotPushes[1].DeploymentID.ValueString(); got != "deployment-staging" {
+		t.Errorf("got staging deployment_id %q, want the pushed %q", got, "deployment-staging")
+	}
+}
+
 // Entries are matched to state by environment, so reordering them changes
 // nothing: no push, and each keeps its own deployment_id.
 func TestModelResourceModifyPlanReorderedPushes(t *testing.T) {
@@ -283,32 +441,46 @@ func TestModelResourceUpdateSequentialPushes(t *testing.T) {
 }
 
 // Creating a model takes the first push, and every other push follows into the
-// model it created, since nothing is deployed anywhere in a new model.
+// model it created, since nothing is deployed anywhere in a new model. staging
+// is configured, which is what lets its push create it, and it lands in state
+// once the push has.
 func TestModelResourceCreateNewModelWithSeveralPushes(t *testing.T) {
 	dir := testModelDir(t, map[string]string{"config.yaml": "model_name: whisper\n"})
 	model := managementapi.Model{
 		Id: "model-1", Name: "whisper", TeamName: "Default Team", CreatedAt: testTimestamp(t),
 	}
+	staging := testAPIEnvironment(t, "staging", 0)
 
-	r, fake, modelSchema := testModelResource(t, map[string]any{
+	var fake *fakeAPI
+	pushRoute := "/v1/models/model-1/deployments"
+	r, apiFake, modelSchema := testModelResource(t, map[string]any{
 		"GET /v1/models":                managementapi.Models{},
 		"POST /v1/prepare_model_upload": managementapi.PrepareModelUploadResponse{},
 		"POST /v1/models": managementapi.CreatedModelDeployment{Model: model, Deployment: managementapi.Deployment{
 			Id: "deployment-production", ModelId: "model-1", CreatedAt: testTimestamp(t),
 			Status: managementapi.DeploymentStatus_BUILDING,
 		}},
-		"POST /v1/models/model-1/deployments": managementapi.CreatedModelDeployment{
+		"POST " + pushRoute: managementapi.CreatedModelDeployment{
 			Model: model, Deployment: managementapi.Deployment{
 				Id: "deployment-staging", ModelId: "model-1", CreatedAt: testTimestamp(t),
 				Status: managementapi.DeploymentStatus_BUILDING,
 			},
 		},
+		// staging exists only once its push created it.
+		"GET /v1/models/model-1/environments": func() any {
+			if len(fake.requestsTo("POST", pushRoute)) == 0 {
+				return managementapi.Environments{}
+			}
+			return managementapi.Environments{Environments: []managementapi.Environment{staging}}
+		},
 	})
+	fake = apiFake
 
 	plan := tfsdk.Plan{Schema: modelSchema, Raw: testModelPlanValue(t, modelSchema, modelResourceModel{
 		Name:                          types.StringValue("whisper"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
+		Environments:                  testModelPlanEnvironments(t, map[string]modelEnvironmentModel{"staging": {}}),
 		Pushes: testModelPushes(t,
 			modelPushModel{
 				ConfigDir:   types.StringValue(dir),
@@ -333,9 +505,12 @@ func TestModelResourceCreateNewModelWithSeveralPushes(t *testing.T) {
 		!strings.Contains(creates[0].Body, `"environment_name":"production"`) {
 		t.Errorf("got model creates %v, want one pushing into production", creates)
 	}
-	if pushes := fake.requestsTo("POST", "/v1/models/model-1/deployments"); len(pushes) != 1 ||
-		!strings.Contains(pushes[0].Body, `"environment_name":"staging"`) {
-		t.Errorf("got pushes %v, want one into staging after the model was created", pushes)
+	pushes := fake.requestsTo("POST", pushRoute)
+	if len(pushes) != 1 || !strings.Contains(pushes[0].Body, `"environment_name":"staging"`) {
+		t.Fatalf("got pushes %v, want one into staging after the model was created", pushes)
+	}
+	if want := `"create_environment_if_missing":true`; !strings.Contains(pushes[0].Body, want) {
+		t.Errorf("got staging push body %q, want it to carry %s", pushes[0].Body, want)
 	}
 
 	var got modelResourceModel
@@ -347,5 +522,12 @@ func TestModelResourceCreateNewModelWithSeveralPushes(t *testing.T) {
 		if got := gotPushes[index].DeploymentID.ValueString(); got != want {
 			t.Errorf("got pushes[%d].deployment_id %q, want %q", index, got, want)
 		}
+	}
+	entries, diags := modelEnvironmentEntries(t.Context(), got.Environments)
+	if diags.HasError() {
+		t.Fatalf("reading environments from state: %v", diags)
+	}
+	if _, ok := entries["staging"]; !ok {
+		t.Error("got no staging in state, want the environment its push created")
 	}
 }

@@ -74,14 +74,41 @@ func (m modelResourceModel) identity() modelIdentity {
 }
 
 // modelPushEntries unpacks pushes, treating null and unknown as no entries,
-// which is the adopted mode.
+// which is the adopted mode. An entry not known yet, such as one taken from a
+// module output that is still unresolved, unpacks with its source and
+// environment unknown, so validation skips it rather than reading it as empty.
 func modelPushEntries(ctx context.Context, pushes types.List) ([]modelPushModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
 	if !modelIsSet(pushes) {
-		return nil, nil
+		return nil, diags
 	}
 	entries := make([]modelPushModel, 0, len(pushes.Elements()))
-	diags := pushes.ElementsAs(ctx, &entries, true)
+	for _, element := range pushes.Elements() {
+		object, ok := element.(types.Object)
+		if !ok || object.IsUnknown() {
+			entries = append(entries, modelPushModel{
+				ConfigDir:   types.StringUnknown(),
+				Config:      types.StringUnknown(),
+				Environment: types.StringUnknown(),
+			})
+			continue
+		}
+		var entry modelPushModel
+		diags.Append(object.As(ctx, &entry, modelObjectAsOptions)...)
+		entries = append(entries, entry)
+	}
 	return entries, diags
+}
+
+// modelPushesKnown reports whether every entry of pushes is known, which the
+// plan needs before it can decide anything about them.
+func modelPushesKnown(pushes types.List) bool {
+	for _, element := range pushes.Elements() {
+		if element.IsUnknown() {
+			return false
+		}
+	}
+	return true
 }
 
 // modelPushList packs entries back into the pushes attribute, null when there
@@ -105,17 +132,23 @@ func modelPushEntriesByKey(entries []modelPushModel) map[string]modelPushModel {
 	return byKey
 }
 
-// modelValidatePushes checks the entries of pushes against each other. Values
-// not known yet are skipped, which is why ModifyPlan runs this again once they
-// are.
+// modelValidatePushes checks the environments of pushes, on their own and
+// against each other. Values not known yet are skipped, which is why ModifyPlan
+// runs this again once they are.
 func modelValidatePushes(entries []modelPushModel, diags *diag.Diagnostics) {
-	if len(entries) < 2 {
-		return
-	}
 	seen := make(map[string]bool, len(entries))
 	for index, entry := range entries {
 		switch {
 		case entry.Environment.IsUnknown():
+		// Empty would be a second way of saying no environment, and would read
+		// as an environment named "" everywhere the environment is looked up.
+		case !entry.Environment.IsNull() && entry.Environment.ValueString() == "":
+			diags.AddAttributeError(
+				modelPushesPath(index).AtName("environment"),
+				"Empty push environment",
+				"Leave environment unset to push outside any environment, rather than setting it to an empty string.",
+			)
+		case len(entries) < 2:
 		case entry.Environment.IsNull():
 			diags.AddAttributeError(
 				modelPushesPath(index).AtName("environment"),
@@ -431,7 +464,10 @@ func (r *modelResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanR
 func (r *modelResource) modifyPushPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	var config modelResourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
-	if resp.Diagnostics.HasError() || config.Pushes.IsUnknown() {
+	// An entry not known yet leaves the plan as Terraform proposed it, with that
+	// entry unknown as a whole. Terraform plans again during the apply, once
+	// everything is known, and the decisions are made then.
+	if resp.Diagnostics.HasError() || config.Pushes.IsUnknown() || !modelPushesKnown(config.Pushes) {
 		return
 	}
 	configPushes, diags := modelPushEntries(ctx, config.Pushes)
