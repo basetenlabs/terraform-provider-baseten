@@ -143,7 +143,51 @@ func TestEnvironmentGroupResourceUpdatePatchesConfiguredValues(t *testing.T) {
 	}
 }
 
-func TestEnvironmentGroupResourceReadAndDeleteMakeNoCalls(t *testing.T) {
+func TestEnvironmentGroupResourceReadRefreshesTeamOnly(t *testing.T) {
+	ctx := t.Context()
+	r := newEnvironmentGroupResource()
+	groupSchema, objectType := environmentGroupTestSchema(t, r)
+
+	// The team was renamed, and the response lists an admin who is not configured.
+	_, managementClient := newFakeAPI(t, map[string]any{
+		"GET /v1/teams/team-ml/environment_groups/staging": managementapi.EnvironmentGroup{
+			Name:     "staging",
+			TeamId:   "team-ml",
+			TeamName: "renamed-ml",
+			ManageAccess: managementapi.EnvironmentGroupManageAccess{
+				IsRestricted: true,
+				Users: &[]managementapi.EnvironmentGroupUser{
+					{UserId: "user-admin"},
+					{UserId: "user-alice"},
+				},
+			},
+		},
+	})
+	r.(*environmentGroupResource).client = managementClient
+
+	state := tfsdk.State{
+		Schema: groupSchema,
+		Raw:    environmentGroupTestValue(objectType, "team-ml", "ml", true, []string{"user-alice"}),
+	}
+	resp := &fwresource.ReadResponse{State: state}
+	r.Read(ctx, fwresource.ReadRequest{State: state}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("got diagnostics %v, want none", resp.Diagnostics)
+	}
+	var got environmentGroupResourceModel
+	if diags := resp.State.Get(ctx, &got); diags.HasError() {
+		t.Fatalf("reading resulting state: %v", diags)
+	}
+	if got.TeamName.ValueString() != "renamed-ml" {
+		t.Errorf("got team_name %q, want %q", got.TeamName.ValueString(), "renamed-ml")
+	}
+	if len(got.ManageAccess.UserIDs) != 1 || got.ManageAccess.UserIDs[0] != "user-alice" {
+		t.Errorf("got user_ids %v, want [user-alice]", got.ManageAccess.UserIDs)
+	}
+}
+
+func TestEnvironmentGroupResourceDeleteMakesNoCalls(t *testing.T) {
 	ctx := t.Context()
 	r := newEnvironmentGroupResource()
 	groupSchema, objectType := environmentGroupTestSchema(t, r)
@@ -155,22 +199,12 @@ func TestEnvironmentGroupResourceReadAndDeleteMakeNoCalls(t *testing.T) {
 		Schema: groupSchema,
 		Raw:    environmentGroupTestValue(objectType, "team-ml", "ml", true, []string{"user-alice"}),
 	}
+	resp := &fwresource.DeleteResponse{State: state}
+	r.Delete(ctx, fwresource.DeleteRequest{State: state}, resp)
 
-	readResp := &fwresource.ReadResponse{State: state}
-	r.Read(ctx, fwresource.ReadRequest{State: state}, readResp)
-	if readResp.Diagnostics.HasError() {
-		t.Fatalf("got read diagnostics %v, want none", readResp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("got diagnostics %v, want none", resp.Diagnostics)
 	}
-	if !readResp.State.Raw.Equal(state.Raw) {
-		t.Error("got state changed by read, want it unchanged")
-	}
-
-	deleteResp := &fwresource.DeleteResponse{State: state}
-	r.Delete(ctx, fwresource.DeleteRequest{State: state}, deleteResp)
-	if deleteResp.Diagnostics.HasError() {
-		t.Fatalf("got delete diagnostics %v, want none", deleteResp.Diagnostics)
-	}
-
 	if len(fake.requests) != 0 {
 		t.Errorf("got %d API requests, want none", len(fake.requests))
 	}

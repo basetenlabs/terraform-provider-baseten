@@ -53,7 +53,7 @@ func (r *environmentGroupResource) Schema(ctx context.Context, req resource.Sche
 			"the same name across the models and chains in a team.\n\n" +
 			"The group must already exist: Baseten creates it when an environment of that name is first created " +
 			"in the team. Use `depends_on` on the model that creates the environment.\n\n" +
-			"The configured values are written on create and update but never read back, so changes made " +
+			"The `manage_access` values are written on create and update but never read back, so changes made " +
 			"outside Terraform are not detected. Destroying only removes the resource from state and leaves the " +
 			"group's settings unchanged.",
 		Attributes: map[string]schema.Attribute{
@@ -168,9 +168,36 @@ func (r *environmentGroupResource) Create(ctx context.Context, req resource.Crea
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// Read keeps state as is: the API returns everyone with effective manage access
-// (admins and directory group members included), not the configured user IDs.
+// Read refreshes only the team. manage_access is kept as is, because the API returns
+// everyone with effective manage access (admins and directory group members
+// included), not the configured user IDs.
 func (r *environmentGroupResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state environmentGroupResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	teamID := state.TeamID.ValueString()
+	var group *managementapi.EnvironmentGroup
+	var err error
+	if teamID == "" {
+		group, err = r.client.API().GetEnvironmentGroupsEnvName(ctx, state.Name.ValueString())
+	} else {
+		group, err = r.client.API().GetTeamsEnvironmentGroupsEnvName(ctx, teamID, state.Name.ValueString())
+	}
+	if err != nil {
+		var respErr *managementapi.ResponseError
+		if errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		resp.Diagnostics.AddError("Unable to read Baseten environment group", err.Error())
+		return
+	}
+
+	applyEnvironmentGroupToModel(&state, teamID, group)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *environmentGroupResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {

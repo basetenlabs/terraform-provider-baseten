@@ -4,7 +4,7 @@ subcategory: ""
 description: |-
   Manage access settings of an environment group, which governs every environment of the same name across the models and chains in a team.
   The group must already exist: Baseten creates it when an environment of that name is first created in the team. Use depends_on on the model that creates the environment.
-  The configured values are written on create and update but never read back, so changes made outside Terraform are not detected. Destroying only removes the resource from state and leaves the group's settings unchanged.
+  The manage_access values are written on create and update but never read back, so changes made outside Terraform are not detected. Destroying only removes the resource from state and leaves the group's settings unchanged.
 ---
 
 # baseten_environment_group (Resource)
@@ -13,7 +13,7 @@ Manage access settings of an environment group, which governs every environment 
 
 The group must already exist: Baseten creates it when an environment of that name is first created in the team. Use `depends_on` on the model that creates the environment.
 
-The configured values are written on create and update but never read back, so changes made outside Terraform are not detected. Destroying only removes the resource from state and leaves the group's settings unchanged.
+The `manage_access` values are written on create and update but never read back, so changes made outside Terraform are not detected. Destroying only removes the resource from state and leaves the group's settings unchanged.
 
 ## Example Usage
 
