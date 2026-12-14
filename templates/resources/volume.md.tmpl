@@ -1,0 +1,91 @@
+---
+page_title: "{{.Name}} {{.Type}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+{{ .Description | trimspace }}
+
+## Example Usage
+
+{{ tffile "examples/resources/baseten_volume/resource.tf" }}
+
+## Mounting it in a model
+
+Mount `version_ref` to pin the version this resource pushed. Each new push
+changes the model's config and redeploys it in the same apply:
+
+```terraform
+resource "baseten_model" "llama" {
+  name = "llama"
+
+  pushes = [{
+    config = yamlencode({
+      # ...
+      bdn = {
+        mounts = [{
+          source = baseten_volume.weights.version_ref
+          path   = "/mnt/weights"
+        }]
+      }
+    })
+  }]
+}
+```
+
+Or mount a tag with `update_policy = "watch"` to follow pushes without
+redeploying:
+
+```terraform
+bdn = {
+  mounts = [{
+    source        = baseten_volume.weights.tag_refs["latest"]
+    path          = "/mnt/weights"
+    update_policy = "watch"
+  }]
+}
+```
+
+## When it pushes
+
+On create, when anything in `push.dir` changes, and when `push.triggers`
+changes. Changing `tags` or `expires_at` alone does not push.
+
+To skip hashing a large directory on every plan, set `push.source_hash` to
+something that changes with it, such as a commit SHA:
+
+```terraform
+push = {
+  dir         = "${path.module}/weights"
+  source_hash = var.weights_commit
+}
+```
+
+## Head
+
+Each push moves head. `version_ref` is the version this resource last pushed,
+not necessarily the current head: pushes made outside Terraform move head
+without showing as drift, and Terraform never moves it back. Read the current
+head with the `baseten_volume` data source.
+
+If the version this resource pushed is deleted or expires, the next plan pushes
+again.
+
+## Destroying
+
+`deletion_protection` defaults to true. Set it to false and apply before
+destroying:
+
+```terraform
+resource "baseten_volume" "weights" {
+  deletion_protection = false
+}
+```
+
+A destroy deletes every version of the volume, each restorable until its
+recovery window closes.
+
+{{ .SchemaMarkdown | trimspace }}

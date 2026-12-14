@@ -13,6 +13,8 @@ require (
 	github.com/hashicorp/terraform-plugin-framework-timetypes v0.5.0
 	github.com/hashicorp/terraform-plugin-go v0.31.0
 	github.com/hashicorp/terraform-plugin-testing v1.16.0
+	github.com/klauspost/compress v1.21.0
+	github.com/zeebo/blake3 v0.3.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
