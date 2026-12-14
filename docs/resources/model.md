@@ -3,9 +3,9 @@ page_title: "baseten_model Resource - baseten"
 subcategory: ""
 description: |-
   A Baseten model, in one of two modes.
-  Adopted, without push: the model has to already exist, and Terraform manages only its environment settings. Nothing is ever created or deleted, and destroying the resource forgets the model rather than removing it.
-  Managed, with push: Terraform owns the model's source and lifetime. It creates the model if it does not exist, pushes a new deployment whenever the source changes, and can delete the model on destroy once deletion_protection is off.
-  Adding push to a model Terraform already adopted moves it between these modes, which changes what an apply and a destroy can do. The plan warns when that happens.
+  Adopted, without pushes: the model has to already exist, and Terraform manages only its environment settings. Nothing is ever created or deleted, and destroying the resource forgets the model rather than removing it.
+  Managed, with pushes: Terraform owns the model's source and lifetime. It creates the model if it does not exist, pushes a new deployment whenever the source changes, and can delete the model on destroy once deletion_protection is off.
+  Adding pushes to a model Terraform already adopted moves it between these modes, which changes what an apply and a destroy can do. The plan warns when that happens.
   environments is exhaustive over what Terraform manages, not over what exists. An environment the configuration never mentions is left alone, so a model can be partly managed here and partly elsewhere.
 ---
 
@@ -13,11 +13,11 @@ description: |-
 
 A Baseten model, in one of two modes.
 
-**Adopted**, without `push`: the model has to already exist, and Terraform manages only its environment settings. Nothing is ever created or deleted, and destroying the resource forgets the model rather than removing it.
+**Adopted**, without `pushes`: the model has to already exist, and Terraform manages only its environment settings. Nothing is ever created or deleted, and destroying the resource forgets the model rather than removing it.
 
-**Managed**, with `push`: Terraform owns the model's source and lifetime. It creates the model if it does not exist, pushes a new deployment whenever the source changes, and can delete the model on destroy once `deletion_protection` is off.
+**Managed**, with `pushes`: Terraform owns the model's source and lifetime. It creates the model if it does not exist, pushes a new deployment whenever the source changes, and can delete the model on destroy once `deletion_protection` is off.
 
-Adding `push` to a model Terraform already adopted moves it between these modes, which changes what an apply and a destroy can do. The plan warns when that happens.
+Adding `pushes` to a model Terraform already adopted moves it between these modes, which changes what an apply and a destroy can do. The plan warns when that happens.
 
 `environments` is exhaustive over what Terraform manages, not over what exists. An environment the configuration never mentions is left alone, so a model can be partly managed here and partly elsewhere.
 
@@ -26,7 +26,7 @@ Adding `push` to a model Terraform already adopted moves it between these modes,
 ### Adopted, managing environments only
 
 ```terraform
-# Adopted mode: no push block, so the model has to already exist and Terraform
+# Adopted mode: no pushes, so the model has to already exist and Terraform
 # manages only its settings. Destroying this forgets the model, never deletes it.
 resource "baseten_model" "qwen_2_5_3b" {
   name = "Qwen-2.5-3B"
@@ -60,17 +60,17 @@ resource "baseten_model" "qwen_2_5_3b" {
 resource "baseten_model" "phi_3_mini" {
   name = "Phi 3 Mini"
 
-  push = {
+  pushes = [{
     # A model directory holding config.yaml and model/model.py. Editing any
     # file it uploads pushes a new deployment.
     config_dir = "${path.module}/phi-3-mini"
 
-    # Where the next push lands. Does not move the deployment already running.
+    # Where the push lands.
     environment = "production"
 
     # Fail the apply if the deployment does not become active.
     wait = true
-  }
+  }]
 
   environments = {
     production = {
@@ -115,8 +115,8 @@ resources:
 
 ### Managed, from an inline configuration
 
-Models built from configuration alone need no directory. Inline `config` cannot
-carry model code, and comments in it are not preserved.
+Models built from configuration alone need no directory. Inline `config` is YAML
+and cannot carry model code.
 
 ```terraform
 # Managed mode with no directory. vLLM serves pinned weights, so the whole
@@ -124,10 +124,11 @@ carry model code, and comments in it are not preserved.
 resource "baseten_model" "qwen_2_5_3b" {
   name = "Qwen-2.5-3B"
 
-  push = {
-    # Everything config.yaml accepts. model_name comes from name above, and
-    # editing any of this pushes a new deployment.
-    config = {
+  pushes = [{
+    # Everything config.yaml accepts, as YAML. model_name comes from name
+    # above, and editing any of this pushes a new deployment. A heredoc
+    # works too, and keeps its comments in what Baseten shows.
+    config = yamlencode({
       model_metadata = {
         tags = ["openai-compatible"]
       }
@@ -151,21 +152,21 @@ resource "baseten_model" "qwen_2_5_3b" {
       runtime = {
         predict_concurrency = 256
       }
-    }
-  }
+    })
+  }]
 }
 ```
 
 ## What causes a push
 
-Managed mode only. An adopted model has no `push` block, so Terraform never
-deploys to it and nothing in this section applies.
+Managed mode only. An adopted model has no `pushes`, so Terraform never deploys
+to it and nothing in this section applies.
 
 A push happens when the source changes, or when a `triggers` entry changes.
-Nothing else in `push` deploys anything.
+Nothing else in a push deploys anything.
 
 ```terraform
-push = {
+pushes = [{
   # Pushes. source_hash is computed from the files this uploads, so editing
   # model/model.py deploys on the next apply.
   config_dir = "${path.module}/phi-3-mini"
@@ -178,25 +179,28 @@ push = {
 
   # None of these push. They apply to the next push, the way a flag applies to
   # the push you are running rather than to the deployment already serving.
-  environment            = "staging"
   deployment_name        = "release-2026-08-01"
   labels                 = { team = "search" }
   wait                   = true
   deploy_timeout_minutes = 45
-}
+}]
 ```
 
 The plan says which of the two happened and names the files that changed. It
 also warns when one of the deferred attributes changed with no push to carry it.
 
+A push that is new, including one whose `environment` changed, follows the
+[takeover rule](../guides/managed-models#take-over-a-model-that-already-exists)
+instead: it deploys only if nothing is deployed where it points.
+
 Hashing reads every uploaded file on every plan. On a directory big enough for
 that to hurt, set `source_hash` yourself and the directory is not read:
 
 ```terraform
-push = {
+pushes = [{
   config_dir  = "${path.module}/phi-3-mini"
   source_hash = var.git_commit_sha
-}
+}]
 ```
 
 Any value that changes when the source does will do. This replaces how the
@@ -224,7 +228,7 @@ environments = {
   reset a setting to its default, so deleting a line does nothing and the plan
   warns when a value in state stops being configured.
 - Settings are written to the environment directly when the apply makes them,
-  except in an environment the apply pushes into through `push.environment`.
+  except in an environment the apply pushes into through a push's `environment`.
   There `autoscaling`, `request_backpressure` and `autoscaling_schedules` go with
   the push: the new deployment starts with them, and the environment takes them
   when the promotion completes, not when `wait` returns. Until then a plan shows
@@ -236,8 +240,8 @@ environments = {
   `promotion_settings_override` and written after.
 - A push into an environment named here creates it if the model does not have
   it yet, which is how the apply that creates a model can push straight into
-  `staging`. Every model has production, so a push with `push.environment`
-  unset or set to `production` works with or without a `production` entry,
+  `staging`. Every model has production, so a push with `environment` unset or
+  set to `production` works with or without a `production` entry,
   which is there only to manage its settings. Any other environment has to be
   named here or already exist, or the push fails.
 
@@ -245,7 +249,7 @@ environments = {
 
 ```terraform
 resource "baseten_model" "phi_3_mini" {
-  push = {
+  pushes = [{
     config_dir = "${path.module}/phi-3-mini"
 
     # Block until the deployment is active, failing the apply if it is not.
@@ -253,9 +257,9 @@ resource "baseten_model" "phi_3_mini" {
 
     # How long Baseten allows the deploy itself to take.
     deploy_timeout_minutes = 45
-  }
+  }]
 
-  # How long Terraform waits. Defaults to 30 minutes.
+  # How long Terraform waits, for the whole apply. Defaults to 30 minutes.
   timeouts {
     create = "45m"
     update = "45m"
@@ -299,12 +303,16 @@ apply it first. To stop managing something without deleting it, use
 
 ### Optional
 
-- `deletion_protection` (Boolean) Whether Terraform is prevented from deleting the model. Defaults to true, because deleting a model also deletes every deployment and environment under it and cannot be undone. Only meaningful alongside `push`: an adopted model is never deleted. Setting this to false also allows the destroy to delete environments, regardless of `environment_deletion_protection`, since they go with the model.
+- `deletion_protection` (Boolean) Whether Terraform is prevented from deleting the model. Defaults to true, because deleting a model also deletes every deployment and environment under it and cannot be undone. Only meaningful alongside `pushes`: an adopted model is never deleted. Setting this to false also allows the destroy to delete environments, regardless of `environment_deletion_protection`, since they go with the model.
 - `environment_deletion_protection` (Boolean) Whether Terraform is prevented from deleting environments. Defaults to true, because deleting an environment is traffic-affecting: Baseten scales the deployment serving it down to zero replicas. While true, removing an entry from `environments` fails the plan, and destroying this resource leaves every environment in place. Set it to false in the same apply that removes an entry to allow the deletion.
 - `environments` (Attributes Map) Environments to manage, keyed by environment name. An entry that does not exist yet is created, except `production`, which Baseten creates with the model. Settings left out of an entry keep their current values. (see [below for nested schema](#nestedatt--environments))
 - `id` (String) Unique identifier of the model. Set this or `name`.
 - `name` (String) Name of the model. Set this or `id`. Changing it targets a different model, which replaces this resource, because Baseten cannot rename a model.
-- `push` (Attributes) Code to deploy, which puts this resource in managed mode. Leave it out to adopt an existing model without deploying anything. Adding it lets Terraform create the model, push a deployment whenever the source changes, and delete the model on destroy. (see [below for nested schema](#nestedatt--push))
+- `pushes` (Attributes List) Code to deploy, which puts this resource in managed mode. Usually a single entry. Leave it out to adopt an existing model without deploying anything. Adding it lets Terraform create the model, push a deployment whenever the source changes, and delete the model on destroy.
+
+When an entry is first added, it pushes unless something is already deployed where it points: a deployment in its environment, or for an entry without `environment`, the model itself. If something is, Terraform takes the local source as what is deployed and pushes only once the source changes.
+
+Use more than one entry to deploy the same model into several environments with different arguments. Every entry then needs a distinct `environment`. Entries push one at a time in the order written. Removing an entry stops Terraform pushing there, and deletes nothing. (see [below for nested schema](#nestedatt--pushes))
 - `team_id` (String) ID of the team owning the model. Conflicts with `team_name`. Set either one to resolve `name` within a single team, since model names are unique only within a team.
 - `team_name` (String) Name of the team owning the model, resolved to an ID. Conflicts with `team_id`.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
@@ -312,7 +320,6 @@ apply it first. To stop managing something without deleting it, use
 ### Read-Only
 
 - `created_at` (String) Time the model was created, in ISO 8601 format.
-- `deployment_id` (String) Unique identifier of the deployment Terraform last pushed. Null in adopted mode, and never reflects a deployment created outside Terraform.
 
 <a id="nestedatt--environments"></a>
 ### Nested Schema for `environments`
@@ -321,16 +328,16 @@ Optional:
 
 - `autoscaling` (Attributes) Autoscaling settings for the environment. Attributes left out keep their current values rather than resetting to Baseten's defaults.
 
-Written to the environment when the apply runs, except when the apply pushes into this environment through `push.environment`. Then it goes with the push: the new deployment starts with it, and the environment takes it when the promotion completes, not when `push.wait` returns. Until then a plan shows it as a change. (see [below for nested schema](#nestedatt--environments--autoscaling))
+Written to the environment when the apply runs, except when the apply pushes into this environment through an entry of `pushes`. Then it goes with the push: the new deployment starts with it, and the environment takes it when the promotion completes, not when the push's `wait` returns. Until then a plan shows it as a change. (see [below for nested schema](#nestedatt--environments--autoscaling))
 - `autoscaling_schedules` (Attributes) Autoscaling schedules for the environment, which override `autoscaling` while active. Left out, Terraform does not manage schedules: the current ones are kept and not read into state. Once set, `schedules` is the complete set, and removing this block later stops managing schedules without deleting them.
 
-Written to the environment when the apply runs, except when the apply pushes into this environment through `push.environment`. Then it goes with the push: the new deployment starts with it, and the environment takes it when the promotion completes, not when `push.wait` returns. Until then a plan shows it as a change. (see [below for nested schema](#nestedatt--environments--autoscaling_schedules))
+Written to the environment when the apply runs, except when the apply pushes into this environment through an entry of `pushes`. Then it goes with the push: the new deployment starts with it, and the environment takes it when the promotion completes, not when the push's `wait` returns. Until then a plan shows it as a change. (see [below for nested schema](#nestedatt--environments--autoscaling_schedules))
 - `promotion` (Attributes) Promotion settings for the environment. Attributes left out keep their current values rather than resetting to Baseten's defaults.
 
-Written to the environment when the apply runs. When the apply pushes into this environment through `push.environment`, they are written before the push so its promotion uses them. If the push creates the environment or the model, they go with the push as its `promotion_settings_override` instead, unless that is set, and are written after. (see [below for nested schema](#nestedatt--environments--promotion))
+Written to the environment when the apply runs. When the apply pushes into this environment through a push's `environment`, they are written before the push so its promotion uses them. If the push creates the environment or the model, they go with the push as its `promotion_settings_override` instead, unless that is set, and are written after. (see [below for nested schema](#nestedatt--environments--promotion))
 - `request_backpressure` (Attributes) Request backpressure settings for the environment. Left out, the current settings are kept. Once set, the block is exact: leaving out `policy` clears it.
 
-Written to the environment when the apply runs, except when the apply pushes into this environment through `push.environment`. Then it goes with the push: the new deployment starts with it, and the environment takes it when the promotion completes, not when `push.wait` returns. Until then a plan shows it as a change. (see [below for nested schema](#nestedatt--environments--request_backpressure))
+Written to the environment when the apply runs, except when the apply pushes into this environment through an entry of `pushes`. Then it goes with the push: the new deployment starts with it, and the environment takes it when the promotion completes, not when the push's `wait` returns. Until then a plan shows it as a change. (see [below for nested schema](#nestedatt--environments--request_backpressure))
 
 Read-Only:
 
@@ -433,12 +440,12 @@ Optional:
 
 
 
-<a id="nestedatt--push"></a>
-### Nested Schema for `push`
+<a id="nestedatt--pushes"></a>
+### Nested Schema for `pushes`
 
 Optional:
 
-- `config` (Dynamic) Model configuration written inline, accepting any field `config.yaml` accepts. Set this or `config_dir`. **Editing it pushes a new deployment**, unless `source_hash` is set. Shorthand for a directory holding only this configuration, so it suits models built from configuration alone and cannot carry model code. `model_name` is filled in from the resource, and comments are not preserved. See the [configuration reference](https://docs.baseten.co/reference/truss-configuration).
+- `config` (String) Model configuration written inline as YAML, accepting any field `config.yaml` accepts. Write it with `yamlencode`: `config = yamlencode({ ... })`. JSON works too, since it is valid YAML. Set this or `config_dir`. **Editing what it says pushes a new deployment**, unless `source_hash` is set. Reformatting the same configuration does not. Shorthand for a directory holding only this configuration, so it suits models built from configuration alone and cannot carry model code. `model_name` is filled in from the resource. See the [configuration reference](https://docs.baseten.co/reference/truss-configuration).
 - `config_dir` (String) Path to the model directory to push, containing at least a `config.yaml`. Set this or `config`. **Editing any file it uploads pushes a new deployment**, unless `source_hash` is set. A `.truss_ignore` file in the directory decides what is uploaded.
 - `deploy_timeout_minutes` (Number) How long Baseten allows the deployment a push creates to take, from 10 to 1440 minutes. Leave unset to use Baseten's own default. This bounds the deploy itself, not how long Terraform waits, which is the resource-level `timeouts` block.
 
@@ -446,11 +453,13 @@ Changing this does not push. It applies to the next push.
 - `deployment_name` (String) Name for the deployment a push creates. Names are unique per model and a push never removes the deployment it replaces, so a literal name can be pushed only once. Leave unset to let Baseten assign `deployment-N`.
 
 Changing this does not push, and does not rename the deployment already running. It applies to the next push.
-- `environment` (String) Environment the next push deploys into. A push to `production`, which every model has, or with this unset, always has an environment to land in. So does a push to an environment configured in `environments`: the push creates it when the model does not have it yet, which is what lets one apply create a model and push straight into a new environment. Any other environment must already exist on the model, or the push fails.
+- `environment` (String) Environment this push deploys into, the same way `--environment` applies to `baseten model push`. Leave unset to push a deployment outside any environment. Required on every entry when `pushes` has more than one, and no two entries may share an environment.
+
+A push to `production`, which every model has, or with this unset, always has somewhere to land. So does a push to an environment configured in `environments`: the push creates it when the model does not have it yet, which is what lets one apply create a model and push straight into a new environment. Any other environment must already exist on the model, or the push fails.
 
 When the environment is configured in `environments`, its settings go with the push and land when the promotion completes. Each setting there says how.
 
-Changing this does not push, and does not move the deployment already running. It applies to the next push, the same way `--environment` applies to `baseten model push`. To move what is deployed now, promote it outside Terraform.
+This identifies the entry: entries are matched to what Terraform recorded by environment, so reordering `pushes` changes nothing. Changing it is the same as removing this entry and adding a new one. The deployment already running in the old environment is left alone, and the new entry pushes if nothing is deployed in its environment yet.
 - `labels` (Map of String) Labels for the deployment a push creates.
 
 Changing this does not push, and does not relabel the deployment already running. It applies to the next push.
@@ -459,7 +468,7 @@ Changing this does not push, and does not relabel the deployment already running
 Changing this does not push. It applies to the next push.
 - `promotion_settings_override` (Attributes) Promotion settings for the promotion a push into `environment` starts, instead of the environment's own. Only that one promotion uses them: the environment keeps its `promotion` settings. Requires `environment`.
 
-Changing this does not push. It applies to the next push. (see [below for nested schema](#nestedatt--push--promotion_settings_override))
+Changing this does not push. It applies to the next push. (see [below for nested schema](#nestedatt--pushes--promotion_settings_override))
 - `region` (String) Slug of the region the next push deploys into, as `baseten model push --region` takes. Leave unset to let Baseten choose.
 
 Changing this does not push, and does not move the deployment already running. It applies to the next push.
@@ -469,12 +478,16 @@ Changing this does not push, and does not move the deployment already running. I
 - `triggers` (Map of String) Arbitrary values that push a new deployment when any of them changes, even though the source did not. Use it to redeploy identical code, for instance because a base image moved or a secret rotated. Keys are yours to choose and record why: `triggers = { base_image = "v2" }`.
 
 Unlike taking over `source_hash`, this composes with automatic hashing, so bumping a trigger forces one push and leaves the source still tracked.
-- `wait` (Boolean) Whether to wait for a pushed deployment to finish deploying, failing the apply if it does not become active. Defaults to false, which returns as soon as the deployment is created, so a later build failure surfaces as drift rather than an apply error. The resource-level `timeouts` block bounds the wait.
+- `wait` (Boolean) Whether to wait for a pushed deployment to finish deploying, failing the apply if it does not become active. Defaults to false, which returns as soon as the deployment is created, so a later build failure surfaces as drift rather than an apply error. Pushes run one at a time in the order written, so a push that waits holds up the ones after it. The resource-level `timeouts` block bounds the whole apply, every push and wait included.
 
 Changing this does not push. It applies to the next push.
 
-<a id="nestedatt--push--promotion_settings_override"></a>
-### Nested Schema for `push.promotion_settings_override`
+Read-Only:
+
+- `deployment_id` (String) Unique identifier of the deployment this push last created. Null until Terraform pushes, including after taking over a model or environment that was already deployed, and never reflects a deployment created outside Terraform.
+
+<a id="nestedatt--pushes--promotion_settings_override"></a>
+### Nested Schema for `pushes.promotion_settings_override`
 
 Optional:
 
@@ -482,10 +495,10 @@ Optional:
 - `ramp_up_duration_seconds` (Number) Duration of the ramp up, in seconds.
 - `ramp_up_while_promoting` (Boolean) Whether to ramp up traffic while promoting.
 - `redeploy_on_promotion` (Boolean) Whether to deploy on all promotions. Enabling this flag allows model code to safely handle environment-specific logic. When a deployment is promoted, a new deployment is created with a copy of the image.
-- `rolling_deploy` (Attributes) Rolling deploy orchestration for the promotion. Setting any of the tuning attributes without `enabled = true` stores the values without turning rolling deploy on. (see [below for nested schema](#nestedatt--push--promotion_settings_override--rolling_deploy))
+- `rolling_deploy` (Attributes) Rolling deploy orchestration for the promotion. Setting any of the tuning attributes without `enabled = true` stores the values without turning rolling deploy on. (see [below for nested schema](#nestedatt--pushes--promotion_settings_override--rolling_deploy))
 
-<a id="nestedatt--push--promotion_settings_override--rolling_deploy"></a>
-### Nested Schema for `push.promotion_settings_override.rolling_deploy`
+<a id="nestedatt--pushes--promotion_settings_override--rolling_deploy"></a>
+### Nested Schema for `pushes.promotion_settings_override.rolling_deploy`
 
 Optional:
 

@@ -36,7 +36,7 @@ const modelProductionEnvironmentName = "production"
 // has no operation timeout of its own and blocks on the provider indefinitely;
 // the first interrupt cancels this context, but a CI job timeout instead kills
 // Terraform mid-apply, which can lose the state write for a model that was
-// already created and leave the state lock held. Only push.wait blocks long
+// already created and leave the state lock held. Only a push's wait blocks long
 // enough for any of this to matter.
 const modelDefaultTimeout = 30 * time.Minute
 
@@ -63,9 +63,8 @@ type modelResourceModel struct {
 	TeamName                      types.String   `tfsdk:"team_name"`
 	DeletionProtection            types.Bool     `tfsdk:"deletion_protection"`
 	EnvironmentDeletionProtection types.Bool     `tfsdk:"environment_deletion_protection"`
-	Push                          types.Object   `tfsdk:"push"`
+	Pushes                        types.List     `tfsdk:"pushes"`
 	Environments                  types.Map      `tfsdk:"environments"`
-	DeploymentID                  types.String   `tfsdk:"deployment_id"`
 	CreatedAt                     types.String   `tfsdk:"created_at"`
 	Timeouts                      timeouts.Value `tfsdk:"timeouts"`
 }
@@ -74,16 +73,100 @@ func (m modelResourceModel) identity() modelIdentity {
 	return modelIdentity{ID: m.ID, Name: m.Name, TeamID: m.TeamID, TeamName: m.TeamName}
 }
 
-// modelPushEntry unpacks the push attribute, treating null and unknown as
-// absent, which is the adopted mode.
-func modelPushEntry(ctx context.Context, push types.Object) (modelPushModel, bool, diag.Diagnostics) {
+// modelPushEntries unpacks pushes, treating null and unknown as no entries,
+// which is the adopted mode. An entry not known yet, such as one taken from a
+// module output that is still unresolved, unpacks with its source and
+// environment unknown, so validation skips it rather than reading it as empty.
+func modelPushEntries(ctx context.Context, pushes types.List) ([]modelPushModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	if !modelIsSet(push) {
-		return modelPushModel{}, false, diags
+	if !modelIsSet(pushes) {
+		return nil, diags
 	}
-	var entry modelPushModel
-	diags.Append(push.As(ctx, &entry, modelObjectAsOptions)...)
-	return entry, true, diags
+	entries := make([]modelPushModel, 0, len(pushes.Elements()))
+	for _, element := range pushes.Elements() {
+		object, ok := element.(types.Object)
+		if !ok || object.IsUnknown() {
+			entries = append(entries, modelPushModel{
+				ConfigDir:   types.StringUnknown(),
+				Config:      types.StringUnknown(),
+				Environment: types.StringUnknown(),
+			})
+			continue
+		}
+		var entry modelPushModel
+		diags.Append(object.As(ctx, &entry, modelObjectAsOptions)...)
+		entries = append(entries, entry)
+	}
+	return entries, diags
+}
+
+// modelPushesKnown reports whether every entry of pushes is known, which the
+// plan needs before it can decide anything about them.
+func modelPushesKnown(pushes types.List) bool {
+	for _, element := range pushes.Elements() {
+		if element.IsUnknown() {
+			return false
+		}
+	}
+	return true
+}
+
+// modelPushList packs entries back into the pushes attribute, null when there
+// are none.
+func modelPushList(ctx context.Context, entries []modelPushModel) (types.List, diag.Diagnostics) {
+	if entries == nil {
+		return types.ListNull(modelPushObjectType()), nil
+	}
+	return types.ListValueFrom(ctx, modelPushObjectType(), entries)
+}
+
+// modelPushEntriesByKey indexes entries by what identifies them, skipping any
+// whose environment is not known yet.
+func modelPushEntriesByKey(entries []modelPushModel) map[string]modelPushModel {
+	byKey := make(map[string]modelPushModel, len(entries))
+	for _, entry := range entries {
+		if !entry.Environment.IsUnknown() {
+			byKey[modelPushKey(entry)] = entry
+		}
+	}
+	return byKey
+}
+
+// modelValidatePushes checks the environments of pushes, on their own and
+// against each other. Values not known yet are skipped, which is why ModifyPlan
+// runs this again once they are.
+func modelValidatePushes(entries []modelPushModel, diags *diag.Diagnostics) {
+	seen := make(map[string]bool, len(entries))
+	for index, entry := range entries {
+		switch {
+		case entry.Environment.IsUnknown():
+		// Empty would be a second way of saying no environment, and would read
+		// as an environment named "" everywhere the environment is looked up.
+		case !entry.Environment.IsNull() && entry.Environment.ValueString() == "":
+			diags.AddAttributeError(
+				modelPushesPath(index).AtName("environment"),
+				"Empty push environment",
+				"Leave environment unset to push outside any environment, rather than setting it to an empty string.",
+			)
+		case len(entries) < 2:
+		case entry.Environment.IsNull():
+			diags.AddAttributeError(
+				modelPushesPath(index).AtName("environment"),
+				"Missing push environment",
+				"Every entry of pushes needs an environment when there is more than one, since the environment "+
+					"is what tells the entries apart.",
+			)
+		case seen[modelPushKey(entry)]:
+			diags.AddAttributeError(
+				modelPushesPath(index).AtName("environment"),
+				"Duplicate push environment",
+				fmt.Sprintf("More than one entry of pushes deploys into environment %q. Each environment can "+
+					"have only one push.", modelPushKey(entry)),
+			)
+		default:
+			seen[modelPushKey(entry)] = true
+		}
+	}
 }
 
 func newModelResource() resource.Resource {
@@ -97,13 +180,13 @@ func (r *modelResource) Metadata(ctx context.Context, req resource.MetadataReque
 func (r *modelResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "A Baseten model, in one of two modes.\n\n" +
-			"**Adopted**, without `push`: the model has to already exist, and Terraform manages only its " +
+			"**Adopted**, without `pushes`: the model has to already exist, and Terraform manages only its " +
 			"environment settings. Nothing is ever created or deleted, and destroying the resource forgets " +
 			"the model rather than removing it.\n\n" +
-			"**Managed**, with `push`: Terraform owns the model's source and lifetime. It creates the model if it does not " +
-			"exist, pushes a new deployment whenever the source changes, and can delete the model on destroy " +
-			"once `deletion_protection` is off.\n\n" +
-			"Adding `push` to a model Terraform already adopted moves it between these modes, which changes " +
+			"**Managed**, with `pushes`: Terraform owns the model's source and lifetime. It creates the model if it " +
+			"does not exist, pushes a new deployment whenever the source changes, and can delete the model on " +
+			"destroy once `deletion_protection` is off.\n\n" +
+			"Adding `pushes` to a model Terraform already adopted moves it between these modes, which changes " +
 			"what an apply and a destroy can do. The plan warns when that happens.\n\n" +
 			"`environments` is exhaustive over what Terraform manages, not over what exists. An environment " +
 			"the configuration never mentions is left alone, so a model can be partly managed here and partly " +
@@ -151,7 +234,7 @@ func (r *modelResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 			"deletion_protection": schema.BoolAttribute{
 				MarkdownDescription: "Whether Terraform is prevented from deleting the model. Defaults to " +
 					"true, because deleting a model also deletes every deployment and environment under it and " +
-					"cannot be undone. Only meaningful alongside `push`: an adopted model is never deleted. " +
+					"cannot be undone. Only meaningful alongside `pushes`: an adopted model is never deleted. " +
 					"Setting this to false also allows the destroy to delete environments, regardless of " +
 					"`environment_deletion_protection`, since they go with the model.",
 				Optional: true,
@@ -182,19 +265,21 @@ func (r *modelResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 				Optional:     true,
 				NestedObject: schema.NestedAttributeObject{Attributes: modelEnvironmentSchemaAttributes()},
 			},
-			"push": schema.SingleNestedAttribute{
-				MarkdownDescription: "Code to deploy, which puts this resource in managed mode. Leave it out " +
-					"to adopt an existing model without deploying anything. Adding it lets Terraform create the " +
-					"model, push a deployment whenever the source changes, and delete the model on destroy.",
-				Optional:   true,
-				Attributes: modelPushSchemaAttributes(),
-			},
-			"deployment_id": schema.StringAttribute{
-				MarkdownDescription: "Unique identifier of the deployment Terraform last pushed. Null in " +
-					"adopted mode, and never reflects a deployment created outside Terraform.",
-				Computed: true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
+			"pushes": schema.ListNestedAttribute{
+				MarkdownDescription: "Code to deploy, which puts this resource in managed mode. Usually a " +
+					"single entry. Leave it out to adopt an existing model without deploying anything. Adding it " +
+					"lets Terraform create the model, push a deployment whenever the source changes, and delete " +
+					"the model on destroy.\n\n" +
+					"When an entry is first added, it pushes unless something is already deployed where it " +
+					"points: a deployment in its environment, or for an entry without `environment`, the model " +
+					"itself. If something is, Terraform takes the local source as what is deployed and pushes " +
+					"only once the source changes.\n\n" +
+					"Use more than one entry to deploy the same model into several environments with different " +
+					"arguments. Every entry then needs a distinct `environment`. Entries push one at a time in " +
+					"the order written. Removing an entry stops Terraform pushing there, and deletes nothing.",
+				Optional: true,
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: modelPushSchemaAttributes(),
 				},
 			},
 			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{Create: true, Update: true}),
@@ -217,16 +302,14 @@ func (r *modelResource) ValidateConfig(ctx context.Context, req resource.Validat
 		modelValidateAutoscalingSchedules(ctx, name, environments[name].AutoscalingSchedules, &resp.Diagnostics)
 	}
 
-	push, hasPush, diags := modelPushEntry(ctx, config.Push)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
+	if config.Pushes.IsUnknown() {
 		return
 	}
-	if !hasPush {
+	if config.Pushes.IsNull() {
 		if config.DeletionProtection.Equal(types.BoolValue(false)) {
 			resp.Diagnostics.AddAttributeWarning(
 				path.Root("deletion_protection"),
-				"Deletion protection does nothing without push",
+				"Deletion protection does nothing without pushes",
 				"This resource adopts a model rather than creating it, so destroying it forgets the model "+
 					"instead of deleting it and there is nothing for deletion_protection to guard. Use "+
 					"environment_deletion_protection to allow environments to be deleted.",
@@ -234,19 +317,39 @@ func (r *modelResource) ValidateConfig(ctx context.Context, req resource.Validat
 		}
 		return
 	}
-
-	switch {
-	case modelIsSet(push.ConfigDir) && modelIsSet(push.Config):
-		resp.Diagnostics.AddError(
-			"Conflicting model configuration",
-			"Set push.config_dir or push.config, not both.",
+	// An empty list would be a second way of saying the model is adopted, with a
+	// different meaning to a reader, so there is only the one.
+	if len(config.Pushes.Elements()) == 0 {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("pushes"),
+			"Empty pushes",
+			"pushes needs at least one entry. Leave it out to adopt the model without deploying anything.",
 		)
-	case push.ConfigDir.IsNull() && push.Config.IsNull():
-		resp.Diagnostics.AddError(
-			"Missing model configuration",
-			"Set push.config_dir or push.config so the provider knows what to deploy.",
-		)
+		return
 	}
+
+	pushes, diags := modelPushEntries(ctx, config.Pushes)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for index, push := range pushes {
+		switch {
+		case modelIsSet(push.ConfigDir) && modelIsSet(push.Config):
+			resp.Diagnostics.AddAttributeError(
+				modelPushesPath(index),
+				"Conflicting model configuration",
+				"Set config_dir or config, not both.",
+			)
+		case push.ConfigDir.IsNull() && push.Config.IsNull():
+			resp.Diagnostics.AddAttributeError(
+				modelPushesPath(index),
+				"Missing model configuration",
+				"Set config_dir or config so the provider knows what to deploy.",
+			)
+		}
+	}
+	modelValidatePushes(pushes, &resp.Diagnostics)
 }
 
 // ModifyPlan reports the problems that are only visible with the configuration
@@ -351,153 +454,226 @@ func (r *modelResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanR
 	r.modifyPushPlan(ctx, req, resp)
 }
 
-// modifyPushPlan settles the source hash so the plan shows whether a push is
-// coming, says why, and announces a move between adopted and managed mode, which
+// modifyPushPlan settles each push's source hash so the plan shows whether it
+// pushes, says why, and announces a move between adopted and managed mode, which
 // changes what an apply and a destroy are able to do.
+//
+// The plan's deployment_id carries the decision to the apply: it is unknown for
+// exactly the entries that push, which keeps the apply from deciding differently
+// than the plan promised.
 func (r *modelResource) modifyPushPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	var config modelResourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
-	configPush, hasPush, diags := modelPushEntry(ctx, config.Push)
+	// An entry not known yet leaves the plan as Terraform proposed it, with that
+	// entry unknown as a whole. Terraform plans again during the apply, once
+	// everything is known, and the decisions are made then.
+	if resp.Diagnostics.HasError() || config.Pushes.IsUnknown() || !modelPushesKnown(config.Pushes) {
+		return
+	}
+	configPushes, diags := modelPushEntries(ctx, config.Pushes)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
+	creating := req.State.Raw.IsNull()
 	var state modelResourceModel
-	var statePush modelPushModel
-	hadPush := false
-	if !req.State.Raw.IsNull() {
+	var statePushes []modelPushModel
+	if !creating {
 		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		statePush, hadPush, diags = modelPushEntry(ctx, state.Push)
+		statePushes, diags = modelPushEntries(ctx, state.Pushes)
 		resp.Diagnostics.Append(diags...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
 	}
+	priorByKey := modelPushEntriesByKey(statePushes)
 
 	switch {
-	case hasPush && !hadPush && !req.State.Raw.IsNull():
+	case len(configPushes) > 0 && len(statePushes) == 0 && !creating:
 		resp.Diagnostics.AddAttributeWarning(
-			path.Root("push"),
+			path.Root("pushes"),
 			"This model is becoming Terraform-managed",
-			"Adding push moves the model from adopted to managed: from now on Terraform pushes a new "+
+			"Adding pushes moves the model from adopted to managed: from now on Terraform pushes a new "+
 				"deployment whenever the source changes, and a destroy can delete the model once "+
-				"deletion_protection is false. Nothing is pushed by this change alone, because the source on "+
-				"disk is taken as the starting point.",
+				"deletion_protection is false. Whether each push deploys now is reported for it separately.",
 		)
-	case !hasPush && hadPush:
+	case len(configPushes) == 0 && len(statePushes) > 0:
 		resp.Diagnostics.AddAttributeWarning(
-			path.Root("push"),
+			path.Root("pushes"),
 			"This model is no longer Terraform-managed",
-			"Removing push moves the model back to adopted. Terraform stops tracking the source and forgets "+
-				"the recorded hash. Nothing is pushed and nothing is deleted, and the deployment already "+
-				"running is left alone.",
+			"Removing pushes moves the model back to adopted. Terraform stops tracking the source and forgets "+
+				"the recorded hashes. Nothing is pushed and nothing is deleted, and the deployments already "+
+				"running are left alone.",
 		)
-		// deployment_id is Computed, so Terraform carries the prior value into the
-		// plan, but adopted mode reports no deployment and the apply nulls it. The
-		// plan has to say so, or the apply returns a value the plan did not promise.
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("deployment_id"), types.StringNull())...)
 	}
-	if !hasPush {
+
+	// An entry dropped from pushes stops being tracked, and its inventory goes
+	// too. That is only knowable once every configured environment is.
+	configByKey := modelPushEntriesByKey(configPushes)
+	if len(configByKey) == len(configPushes) {
+		for _, prior := range statePushes {
+			if _, kept := configByKey[modelPushKey(prior)]; kept {
+				continue
+			}
+			_ = resp.Private.SetKey(ctx, modelPushHashesKey(prior), nil)
+			if len(configPushes) > 0 {
+				resp.Diagnostics.AddAttributeWarning(
+					path.Root("pushes"),
+					"A push is no longer managed",
+					fmt.Sprintf("%s was removed, so Terraform stops pushing there. Nothing is deleted, and the "+
+						"deployment already running is left alone.", modelPushDescription(prior)),
+				)
+			}
+		}
+	}
+	if len(configPushes) == 0 {
 		return
 	}
 
-	// Settle the hash the plan will compare against. A configured source_hash is
-	// taken verbatim, which is the point of setting it: the source is not read.
-	// Otherwise walk the source, unless something it depends on is still unknown.
-	plannedPush := configPush
-	changeSummary := ""
-	var source *modelPushSource
-	switch {
-	case modelIsSet(configPush.SourceHash):
-	case configPush.ConfigDir.IsUnknown() || configPush.Config.IsUnknown():
-		// source_hash is set unknown explicitly. It is Optional+Computed, so
-		// Terraform has already backfilled the prior value into the plan, and
-		// leaving that would read as "source unchanged" and skip the push.
-		plannedPush.SourceHash = types.StringUnknown()
-	default:
-		// Hashing uses the source as written, before model_name is filled in, so
-		// it never depends on resolving the model.
-		resolved, sourceDiags := modelPushResolveSource(ctx, configPush, "")
-		resp.Diagnostics.Append(sourceDiags...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		source = resolved
-		defer source.Close()
-
-		hashes, err := source.Hashes(ctx)
-		if err != nil {
-			resp.Diagnostics.AddAttributeError(path.Root("push"), "Unable to hash the model source", err.Error())
-			return
-		}
-		plannedPush.SourceHash = types.StringValue(hashes.OverallHash())
-
-		if prior, found := modelPushReadHashes(ctx, req.Private); found {
-			changeSummary = hashes.ChangeSummary(prior)
-		}
-		modelPushWriteHashes(ctx, resp.Private, hashes)
+	modelValidatePushes(configPushes, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
 	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, modelPushPath("source_hash"), plannedPush.SourceHash)...)
 
-	// Report what the apply will do with it.
-	switch {
-	// Creating the resource. Whether this pushes depends on whether the model
-	// already exists, which only the apply can resolve: an absent model is
-	// created by pushing, and an existing one is taken over as it stands.
-	// deployment_id is unknown for a create either way.
-	case req.State.Raw.IsNull():
+	// Whether a create pushes depends on whether the model already exists, which
+	// only the apply can resolve: an absent model is created by pushing, and an
+	// existing one gets the same first-push rule as an update.
+	if creating {
 		resp.Diagnostics.AddAttributeWarning(
-			path.Root("push"),
-			"Whether this pushes depends on whether the model exists",
+			path.Root("pushes"),
+			"Whether this pushes depends on what already exists",
 			"If no model matches, Terraform creates it by pushing the configured source. If one already "+
-				"matches, Terraform takes it over and records the source hash without pushing, leaving the "+
-				"running deployment alone.",
+				"matches, each push deploys only if nothing is deployed where it points yet. Otherwise Terraform "+
+				"records the source hash without pushing, leaving the running deployment alone.",
 		)
-
-	// State exists with no recorded baseline, so the model is being taken over
-	// rather than updated. The hash describes the local source, which Baseten
-	// cannot confirm matches what is deployed.
-	case !hadPush || !modelIsSet(statePush.SourceHash):
-		resp.Diagnostics.AddAttributeWarning(
-			path.Root("push"),
-			"Taking over the model's source without pushing",
-			"Terraform recorded the hash of the local source as its starting point and will not push. "+
-				"Baseten does not report what a deployment was built from, so confirm the source matches what "+
-				"is deployed. Editing the source pushes on the next apply.",
-		)
-
-	case modelPushDeploys(plannedPush, statePush):
-		detail := "Applying this pushes a new deployment."
-		if changeSummary != "" {
-			detail = fmt.Sprintf("Applying this pushes a new deployment: %s.", changeSummary)
-		}
-		resp.Diagnostics.AddAttributeWarning(path.Root("push"), "A new deployment will be pushed", detail)
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("deployment_id"), types.StringUnknown())...)
-
-		// Have Baseten check the configuration now, so a bad one fails the plan
-		// rather than the apply. Only on a plan that will actually push: doing it
-		// on every plan would put a network call in front of every refresh to
-		// validate a configuration that is not going anywhere.
-		if source != nil {
-			source.options.CreateEnvironmentIfMissing = modelPushCreatesEnvironment(configPush, config.Environments)
-			resp.Diagnostics.Append(source.Validate(ctx, r.client, state.ID.ValueString(), state.TeamID.ValueString())...)
-		}
-
-	default:
-		if deferred := modelPushDeferredChanges(plannedPush, statePush); len(deferred) > 0 {
-			resp.Diagnostics.AddAttributeWarning(
-				path.Root("push"),
-				"These changes apply to the next push",
-				fmt.Sprintf("%s changed, which does not deploy anything by itself and leaves the deployment "+
-					"already running as it is. Edit the model source, or add a push.triggers entry, to deploy "+
-					"with the new values.", strings.Join(deferred, ", ")),
-			)
-		}
 	}
+
+	planned := make([]modelPushModel, len(configPushes))
+	for index, configPush := range configPushes {
+		at := modelPushesPath(index)
+		plannedPush := configPush
+		prior, hadPrior := priorByKey[modelPushKey(configPush)]
+		if configPush.Environment.IsUnknown() {
+			hadPrior = false
+		}
+
+		// Settle the hash the plan will compare against. A configured source_hash
+		// is taken verbatim, which is the point of setting it: the source is not
+		// read. Otherwise walk the source, unless something it depends on is still
+		// unknown.
+		changeSummary := ""
+		var source *modelPushSource
+		switch {
+		case modelIsSet(configPush.SourceHash):
+		case configPush.ConfigDir.IsUnknown() || configPush.Config.IsUnknown():
+			// Left unknown explicitly, since reading as unchanged would skip the push.
+			plannedPush.SourceHash = types.StringUnknown()
+		default:
+			// Hashing uses the source as written, before model_name is filled in,
+			// so it never depends on resolving the model.
+			resolved, sourceDiags := modelPushResolveSource(ctx, configPush, "", at)
+			resp.Diagnostics.Append(sourceDiags...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			source = resolved
+			defer source.Close()
+
+			hashes, err := source.Hashes(ctx)
+			if err != nil {
+				resp.Diagnostics.AddAttributeError(at, "Unable to hash the model source", err.Error())
+				return
+			}
+			plannedPush.SourceHash = types.StringValue(hashes.OverallHash())
+
+			if !configPush.Environment.IsUnknown() {
+				hashesKey := modelPushHashesKey(configPush)
+				if priorHashes, found := modelPushReadHashes(ctx, req.Private, hashesKey); found {
+					changeSummary = hashes.ChangeSummary(priorHashes)
+				}
+				modelPushWriteHashes(ctx, resp.Private, hashesKey, hashes)
+			}
+		}
+
+		// Report what the apply will do with it.
+		description := modelPushDescription(configPush)
+		deployDetail := ""
+		switch {
+		// Only the apply can tell, once the model and the environment are known.
+		case creating || configPush.Environment.IsUnknown():
+			plannedPush.DeploymentID = types.StringUnknown()
+
+		// Nothing recorded for this entry, so it is new. It pushes unless
+		// something is already deployed where it points, in which case the local
+		// source is taken as what is deployed, since Baseten does not report what
+		// a deployment was built from.
+		case !hadPrior || !modelIsSet(prior.SourceHash):
+			deployed, deployedDiags := r.modelPushTargetDeployed(ctx, state.ID.ValueString(), configPush)
+			resp.Diagnostics.Append(deployedDiags...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			if deployed {
+				plannedPush.DeploymentID = types.StringNull()
+				resp.Diagnostics.AddAttributeWarning(
+					at,
+					"Taking over the deployed source without pushing",
+					fmt.Sprintf("%s points where something is already deployed, so Terraform recorded the hash "+
+						"of the local source as its starting point and will not push. Baseten does not report "+
+						"what a deployment was built from, so confirm the source matches what is deployed. "+
+						"Editing the source pushes on the next apply.", description),
+				)
+			} else {
+				deployDetail = fmt.Sprintf("%s points where nothing is deployed yet, so applying this pushes a "+
+					"new deployment.", description)
+			}
+
+		case modelPushDeploys(plannedPush, prior):
+			deployDetail = fmt.Sprintf("%s pushes a new deployment when applied.", description)
+			if changeSummary != "" {
+				deployDetail = fmt.Sprintf("%s pushes a new deployment when applied: %s.", description, changeSummary)
+			}
+
+		default:
+			plannedPush.DeploymentID = prior.DeploymentID
+			if deferred := modelPushDeferredChanges(plannedPush, prior); len(deferred) > 0 {
+				resp.Diagnostics.AddAttributeWarning(
+					at,
+					"These changes apply to the next push",
+					fmt.Sprintf("%s: %s changed, which does not deploy anything by itself and leaves the "+
+						"deployment already running as it is. Edit the model source, or add a triggers entry, to "+
+						"deploy with the new values.", description, strings.Join(deferred, ", ")),
+				)
+			}
+		}
+
+		if deployDetail != "" {
+			plannedPush.DeploymentID = types.StringUnknown()
+			resp.Diagnostics.AddAttributeWarning(at, "A new deployment will be pushed", deployDetail)
+
+			// Have Baseten check the configuration now, so a bad one fails the plan
+			// rather than the apply. Only on a plan that will actually push: doing
+			// it on every plan would put a network call in front of every refresh
+			// to validate a configuration that is not going anywhere.
+			if source != nil {
+				source.options.CreateEnvironmentIfMissing = modelPushCreatesEnvironment(configPush, config.Environments)
+				resp.Diagnostics.Append(source.Validate(
+					ctx, r.client, state.ID.ValueString(), state.TeamID.ValueString(), at)...)
+			}
+		}
+		planned[index] = plannedPush
+	}
+
+	pushes, diags := modelPushList(ctx, planned)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("pushes"), pushes)...)
 }
 
 func (r *modelResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -522,17 +698,10 @@ func (r *modelResource) Create(ctx context.Context, req resource.CreateRequest, 
 		return
 	}
 
-	push, hasPush, diags := modelPushEntry(ctx, plan.Push)
+	pushes, diags := modelSettlePushSourceHashes(ctx, plan.Pushes)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
-	}
-	if hasPush {
-		push, diags = r.settlePushSourceHash(ctx, &plan, push)
-		resp.Diagnostics.Append(diags...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
 	}
 
 	timeout, diags := plan.Timeouts.Create(ctx, modelDefaultTimeout)
@@ -550,56 +719,98 @@ func (r *modelResource) Create(ctx context.Context, req resource.CreateRequest, 
 	}
 
 	// Nothing has been deployed by Terraform yet, and deployment_id is Computed,
-	// so it arrives unknown and has to be settled here whether or not this
-	// creates a deployment. Leaving it unknown fails the apply.
-	plan.DeploymentID = types.StringNull()
+	// so it arrives unknown and has to be settled here whether or not an entry
+	// pushes. Leaving it unknown fails the apply. Entries that push set it again.
+	for index := range pushes {
+		pushes[index].DeploymentID = types.StringNull()
+	}
 
-	pushTarget := ""
+	deploying := make([]bool, len(pushes))
+	pushTargets := map[string]bool{}
 	switch {
-	case !found && !hasPush:
+	case !found && len(pushes) == 0:
 		resp.Diagnostics.Append(modelNotFoundError(plan))
 		return
 	case !found:
-		// The only way to create a model is to push one, so the environment it
-		// lands in does not exist yet either. Its settings go with the push, all
-		// of them since there is nothing to differ from, and the reconcile below
-		// leaves them out. Every other environment is written after the push.
+		// The only way to create a model is to push one, so the first push creates
+		// it, and the environment it lands in does not exist yet either. Its
+		// settings go with the push, all of them since there is nothing to differ
+		// from, and the reconcile below writes only its promotion settings.
 		var target *modelPushTarget
-		pushTarget = modelPushTargetName(push, plan.Environments)
-		if pushTarget != "" {
+		firstTarget := modelPushTargetName(pushes[0], plan.Environments)
+		if firstTarget != "" {
 			entries, entriesDiags := modelEnvironmentEntries(ctx, plan.Environments)
 			resp.Diagnostics.Append(entriesDiags...)
-			changes, changesDiags := modelEnvironmentChangesFor(ctx, entries[pushTarget], nil)
+			changes, changesDiags := modelEnvironmentChangesFor(ctx, entries[firstTarget], nil)
 			resp.Diagnostics.Append(changesDiags...)
 			if resp.Diagnostics.HasError() {
 				return
 			}
 			target = &modelPushTarget{changes: changes}
+			pushTargets[firstTarget] = true
 		}
-		result, pushDiags := r.pushModel(ctx, push, plan.Environments, target, "", teamID, plan.Name.ValueString())
+		result, pushDiags := r.pushModel(
+			ctx, pushes[0], plan.Environments, target, "", teamID, plan.Name.ValueString(), modelPushesPath(0))
 		resp.Diagnostics.Append(pushDiags...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
 		model = result.Model
-		plan.DeploymentID = types.StringValue(result.Deployment.Id)
+		pushes[0].DeploymentID = types.StringValue(result.Deployment.Id)
+
+		// The model is new, so nothing is deployed where any other push points.
+		for index := 1; index < len(pushes); index++ {
+			deploying[index] = true
+		}
+	default:
+		// The model exists, which covers both adopted mode and a managed resource
+		// whose model was created elsewhere. Each push follows the same rule as an
+		// entry newly added on update: it pushes only if nothing is deployed where
+		// it points, and otherwise records the planned source hash as its starting
+		// point and leaves what is deployed serving.
+		for index, push := range pushes {
+			deployed, deployedDiags := r.modelPushTargetDeployed(ctx, model.Id, push)
+			resp.Diagnostics.Append(deployedDiags...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			deploying[index] = !deployed
+		}
 	}
-	// Anything else takes over a model that already exists, pushing nothing, so
-	// whatever is already deployed keeps serving. That covers both adopted mode
-	// and a managed resource whose model was created elsewhere, which records the
-	// planned source hash as its starting point.
 	applyModelToModel(&plan, teamID, model)
 
-	// Nothing was managed before, so there is nothing to delete. The push target
-	// exists now, so this writes only its promotion settings, which the push sent
-	// as a one-off override, so later promotions use them too.
-	environments, _, diags := r.reconcileEnvironments(
-		ctx, model.Id, plan.Environments, types.MapNull(modelEnvironmentObjectType()), false, pushTarget)
+	for index, push := range pushes {
+		if name := modelPushTargetName(push, plan.Environments); deploying[index] && name != "" {
+			pushTargets[name] = true
+		}
+	}
+
+	// Nothing was managed before, so there is nothing to delete. An environment
+	// the first push created exists now, so this writes only its promotion
+	// settings, which the push sent as a one-off override, so later promotions
+	// use them too.
+	plannedEnvironments := plan.Environments
+	environments, targets, diags := r.reconcileEnvironments(
+		ctx, model.Id, plannedEnvironments, types.MapNull(modelEnvironmentObjectType()), false, pushTargets)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	plan.Environments = environments
+
+	// A create that fails records nothing, even once the model exists, because
+	// Terraform would taint a recorded resource and replace it, which can delete
+	// the model. The next apply finds the model instead, and the same rule pushes
+	// exactly the entries that never reached Baseten.
+	resp.Diagnostics.Append(r.runPushes(ctx, &plan, plannedEnvironments, pushes, deploying, targets)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	plan.Pushes, diags = modelPushList(ctx, pushes)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -747,27 +958,35 @@ func (r *modelResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	defer cancel()
 
 	// Model identity and team force replacement, so they are already resolved.
-	push, pushes, diags := r.updatePushDecision(ctx, &plan, state)
+	pushes, diags := modelSettlePushSourceHashes(ctx, plan.Pushes)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	// Environment settings go before the push, so the environment it lands in
-	// has its promotion settings in place when the push starts a promotion. The
-	// rest of that environment's settings go with the push.
-	pushTarget := ""
-	if pushes {
-		pushTarget = modelPushTargetName(push, plan.Environments)
+	// The plan decided which entries push, and said so by leaving their
+	// deployment_id unknown. Removing an entry, or all of pushes, stops managing
+	// it: it is not a delete and not a final push, so what is running stays.
+	deploying := make([]bool, len(pushes))
+	pushTargets := map[string]bool{}
+	for index, push := range pushes {
+		deploying[index] = push.DeploymentID.IsUnknown()
+		if name := modelPushTargetName(push, plan.Environments); deploying[index] && name != "" {
+			pushTargets[name] = true
+		}
 	}
+
+	// Environment settings go before the pushes, so each environment a push lands
+	// in has its promotion settings in place when the push starts a promotion.
+	// The rest of that environment's settings go with the push.
 	plannedEnvironments := plan.Environments
-	environments, target, diags := r.reconcileEnvironments(
+	environments, targets, diags := r.reconcileEnvironments(
 		ctx,
 		state.ID.ValueString(),
 		plannedEnvironments,
 		state.Environments,
 		!plan.EnvironmentDeletionProtection.ValueBool(),
-		pushTarget,
+		pushTargets,
 	)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -775,103 +994,104 @@ func (r *modelResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	}
 	plan.Environments = environments
 
-	if !pushes {
-		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(r.runPushes(ctx, &plan, plannedEnvironments, pushes, deploying, targets)...)
+
+	// A push that never reached Baseten, whether it failed or a failure before it
+	// stopped it, records its prior entry rather than the plan's, or nothing for
+	// an entry that is new. Recording the plan would store the source hash of a
+	// push that never happened, and the next plan would read the source as
+	// unchanged and never retry it. Nothing else can recover from that, since
+	// Baseten does not report what a deployment was built from, whereas an
+	// environment setting is re-read on every refresh.
+	statePushes, diags := modelPushEntries(ctx, state.Pushes)
+	resp.Diagnostics.Append(diags...)
+	if diags.HasError() {
 		return
 	}
-
-	result, pushDiags := r.pushModel(
-		ctx, push, plannedEnvironments, target, state.ID.ValueString(), "", state.Name.ValueString())
-	resp.Diagnostics.Append(pushDiags...)
-	if result == nil {
-		// A push that never reached Baseten records prior state plus the
-		// environment writes that did land, rather than the plan. Recording the
-		// plan would store the source hash of a push that never happened, and the
-		// next plan would read the source as unchanged and never retry it. Nothing
-		// else can recover from that, since Baseten does not report what a
-		// deployment was built from, whereas an environment setting is re-read on
-		// every refresh.
-		resp.State = req.State
-		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("environments"), environments)...)
+	priorByKey := modelPushEntriesByKey(statePushes)
+	var recorded []modelPushModel
+	for _, push := range pushes {
+		if !push.DeploymentID.IsUnknown() {
+			recorded = append(recorded, push)
+			continue
+		}
 		// ModifyPlan recorded the new inventory in private state. Drop it, so the
 		// retry describes its changes against the source that was last pushed
 		// rather than against one that never was. An empty value removes the key.
-		_ = resp.Private.SetKey(ctx, modelPushHashesKey, nil)
-		return
+		_ = resp.Private.SetKey(ctx, modelPushHashesKey(push), nil)
+		if prior, found := priorByKey[modelPushKey(push)]; found {
+			recorded = append(recorded, prior)
+		}
 	}
-	// A result means Baseten created the deployment. Waiting for it to settle can
-	// still fail, by timing out or by the deployment failing to build, and neither
-	// un-pushes it: the deployment exists, and reporting otherwise would have the
-	// next apply push the same source again alongside it. So state records it
-	// either way.
-	plan.DeploymentID = types.StringValue(result.Deployment.Id)
-
-	// A push target that did not exist was created by the push, which sent its
-	// promotion settings only as a one-off override. Write them to it now so
-	// later promotions use them too, and read it into state.
-	if target != nil && !target.existed {
-		targetPlanned, mapDiags := types.MapValue(modelEnvironmentObjectType(),
-			map[string]attr.Value{pushTarget: plannedEnvironments.Elements()[pushTarget]})
-		resp.Diagnostics.Append(mapDiags...)
-		// Only this step's own errors stop it: the push may already have failed its
-		// wait, and the deployment it created still has to be recorded.
-		if mapDiags.HasError() {
-			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-			return
-		}
-		created, _, createdDiags := r.reconcileEnvironments(
-			ctx, state.ID.ValueString(), targetPlanned, types.MapNull(modelEnvironmentObjectType()), false, pushTarget)
-		resp.Diagnostics.Append(createdDiags...)
-		if createdDiags.HasError() {
-			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-			return
-		}
-		merged := environments.Elements()
-		merged[pushTarget] = created.Elements()[pushTarget]
-		plan.Environments, mapDiags = types.MapValue(modelEnvironmentObjectType(), merged)
-		resp.Diagnostics.Append(mapDiags...)
+	plan.Pushes, diags = modelPushList(ctx, recorded)
+	resp.Diagnostics.Append(diags...)
+	if diags.HasError() {
+		return
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// updatePushDecision settles the plan's push and reports whether this apply
-// pushes, which is when something that deploys changed: the source's identity or
-// the explicit triggers. Everything else in `push` is an argument the next push
-// will use, so it lands in state and does nothing else.
-func (r *modelResource) updatePushDecision(
+// runPushes pushes the entries marked deploying, one at a time in order, and
+// records each deployment in its entry. The first failure stops the rest, which
+// keep an unknown deployment_id so the caller can tell they never reached
+// Baseten.
+func (r *modelResource) runPushes(
 	ctx context.Context,
 	plan *modelResourceModel,
-	state modelResourceModel,
-) (modelPushModel, bool, diag.Diagnostics) {
-	push, hasPush, diags := modelPushEntry(ctx, plan.Push)
-	if diags.HasError() {
-		return push, false, diags
-	}
-	statePush, hadPush, stateDiags := modelPushEntry(ctx, state.Push)
-	diags.Append(stateDiags...)
-	if diags.HasError() {
-		return push, false, diags
-	}
+	plannedEnvironments types.Map,
+	pushes []modelPushModel,
+	deploying []bool,
+	targets map[string]*modelPushTarget,
+) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for index, push := range pushes {
+		if !deploying[index] {
+			continue
+		}
+		pushTarget := modelPushTargetName(push, plannedEnvironments)
+		target := targets[pushTarget]
+		result, pushDiags := r.pushModel(
+			ctx, push, plannedEnvironments, target, plan.ID.ValueString(), "", plan.Name.ValueString(),
+			modelPushesPath(index))
+		diags.Append(pushDiags...)
+		if result == nil {
+			return diags
+		}
+		// A result means Baseten created the deployment. Waiting for it to settle
+		// can still fail, by timing out or by the deployment failing to build, and
+		// neither un-pushes it: the deployment exists, and reporting otherwise
+		// would have the next apply push the same source again alongside it. So
+		// the entry records it either way.
+		pushes[index].DeploymentID = types.StringValue(result.Deployment.Id)
 
-	// Removing push stops managing the artifact. It is not a delete and not a
-	// final push, so the deployment already running is left alone.
-	if !hasPush {
-		plan.DeploymentID = types.StringNull()
-		return push, false, diags
+		// A push target that did not exist was created by the push, which sent its
+		// promotion settings only as a one-off override. Write them to it now so
+		// later promotions use them too, and read it into state.
+		if target != nil && !target.existed {
+			targetPlanned, mapDiags := types.MapValue(modelEnvironmentObjectType(),
+				map[string]attr.Value{pushTarget: plannedEnvironments.Elements()[pushTarget]})
+			diags.Append(mapDiags...)
+			if mapDiags.HasError() {
+				return diags
+			}
+			created, _, createdDiags := r.reconcileEnvironments(
+				ctx, plan.ID.ValueString(), targetPlanned, types.MapNull(modelEnvironmentObjectType()), false,
+				map[string]bool{pushTarget: true})
+			diags.Append(createdDiags...)
+			if createdDiags.HasError() {
+				return diags
+			}
+			merged := plan.Environments.Elements()
+			merged[pushTarget] = created.Elements()[pushTarget]
+			plan.Environments, mapDiags = types.MapValue(modelEnvironmentObjectType(), merged)
+			diags.Append(mapDiags...)
+		}
+		if diags.HasError() {
+			return diags
+		}
 	}
-	push, settleDiags := r.settlePushSourceHash(ctx, plan, push)
-	diags.Append(settleDiags...)
-	if diags.HasError() {
-		return push, false, diags
-	}
-
-	// No prior hash means the model is being taken over, so record what the plan
-	// computed and leave whatever is deployed serving.
-	if !hadPush || !modelIsSet(statePush.SourceHash) {
-		return push, false, diags
-	}
-	return push, modelPushDeploys(push, statePush), diags
+	return diags
 }
 
 // Delete forgets the model, which this resource never created. Environments are
@@ -883,18 +1103,13 @@ func (r *modelResource) Delete(ctx context.Context, req resource.DeleteRequest, 
 		return
 	}
 
-	_, hasPush, diags := modelPushEntry(ctx, state.Push)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
 	// Only a managed model can be deleted; an adopted one is forgotten from state.
 	// Deleting it cascades to every deployment and environment under it, so
 	// environment_deletion_protection has nothing left to guard and is not
 	// consulted, matching the dashboard, which does not ask about environments
 	// when deleting a model.
-	if hasPush && !state.DeletionProtection.ValueBool() {
+	managed := modelIsSet(state.Pushes) && len(state.Pushes.Elements()) > 0
+	if managed && !state.DeletionProtection.ValueBool() {
 		if _, err := r.client.API().DeleteModels(ctx, state.ID.ValueString()); err != nil && !modelIsNotFound(err) {
 			resp.Diagnostics.AddError("Unable to delete the Baseten model", err.Error())
 		}
@@ -929,52 +1144,48 @@ func (r *modelResource) Delete(ctx context.Context, req resource.DeleteRequest, 
 	}
 }
 
-// settlePushSourceHash gives the plan's push a concrete source hash, computing
-// one when the plan could not. ModifyPlan leaves it unknown if part of an inline
-// configuration was unresolved then, and state cannot hold an unknown, so the
-// apply has to finish the job or Terraform rejects the result.
-func (r *modelResource) settlePushSourceHash(
-	ctx context.Context,
-	plan *modelResourceModel,
-	push modelPushModel,
-) (modelPushModel, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	if modelIsSet(push.SourceHash) {
-		return push, diags
-	}
-
-	source, sourceDiags := modelPushResolveSource(ctx, push, "")
-	diags.Append(sourceDiags...)
+// modelSettlePushSourceHashes unpacks the planned pushes, giving each a concrete
+// source hash, computing one where the plan could not. ModifyPlan leaves it
+// unknown if part of an inline configuration was unresolved then, and state
+// cannot hold an unknown, so the apply has to finish the job or Terraform rejects
+// the result.
+func modelSettlePushSourceHashes(ctx context.Context, pushes types.List) ([]modelPushModel, diag.Diagnostics) {
+	entries, diags := modelPushEntries(ctx, pushes)
 	if diags.HasError() {
-		return push, diags
+		return nil, diags
 	}
-	defer source.Close()
-
-	hashes, err := source.Hashes(ctx)
-	if err != nil {
-		diags.AddAttributeError(path.Root("push"), "Unable to hash the model source", err.Error())
-		return push, diags
+	for index, push := range entries {
+		if modelIsSet(push.SourceHash) {
+			continue
+		}
+		at := modelPushesPath(index)
+		source, sourceDiags := modelPushResolveSource(ctx, push, "", at)
+		diags.Append(sourceDiags...)
+		if diags.HasError() {
+			return nil, diags
+		}
+		hashes, err := source.Hashes(ctx)
+		source.Close()
+		if err != nil {
+			diags.AddAttributeError(at, "Unable to hash the model source", err.Error())
+			return nil, diags
+		}
+		entries[index].SourceHash = types.StringValue(hashes.OverallHash())
 	}
-	push.SourceHash = types.StringValue(hashes.OverallHash())
-
-	object, objectDiags := types.ObjectValueFrom(ctx, modelPushObjectType().AttrTypes, &push)
-	diags.Append(objectDiags...)
-	if diags.HasError() {
-		return push, diags
-	}
-	plan.Push = object
-	return push, diags
+	return entries, diags
 }
 
 // pushModel resolves the configured source and pushes it, carrying target's
 // settings when it is not nil. modelID is empty to create the model, in which case
-// modelName has to be known, since a model cannot be created without a name.
+// modelName has to be known, since a model cannot be created without a name. at
+// is the entry's path, which errors are attached to.
 func (r *modelResource) pushModel(
 	ctx context.Context,
 	push modelPushModel,
 	environments types.Map,
 	target *modelPushTarget,
 	modelID, teamID, modelName string,
+	at path.Path,
 ) (*client.PushModelResult, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if modelID == "" && modelName == "" {
@@ -987,7 +1198,7 @@ func (r *modelResource) pushModel(
 		return nil, diags
 	}
 
-	source, sourceDiags := modelPushResolveSource(ctx, push, modelName)
+	source, sourceDiags := modelPushResolveSource(ctx, push, modelName, at)
 	diags.Append(sourceDiags...)
 	if diags.HasError() {
 		return nil, diags
@@ -1018,16 +1229,16 @@ func modelNotFoundError(plan modelResourceModel) diag.Diagnostic {
 		return diag.NewAttributeErrorDiagnostic(
 			path.Root("id"),
 			"Model not found",
-			fmt.Sprintf("No model has ID %q. Without a push block this resource adopts an existing model "+
-				"and cannot create one, because creating a model means deploying code to it. Add push to "+
+			fmt.Sprintf("No model has ID %q. Without pushes this resource adopts an existing model "+
+				"and cannot create one, because creating a model means deploying code to it. Add pushes to "+
 				"have Terraform create it.", plan.ID.ValueString()),
 		)
 	}
 	return diag.NewAttributeErrorDiagnostic(
 		path.Root("name"),
 		"Model not found",
-		fmt.Sprintf("No model is named %q. Without a push block this resource adopts an existing model "+
-			"and cannot create one, because creating a model means deploying code to it. Add push to have "+
+		fmt.Sprintf("No model is named %q. Without pushes this resource adopts an existing model "+
+			"and cannot create one, because creating a model means deploying code to it. Add pushes to have "+
 			"Terraform create it.", plan.Name.ValueString()),
 	)
 }
@@ -1099,18 +1310,19 @@ type modelPushTarget struct {
 // reconcileEnvironments upserts every configured environment and deletes the ones
 // dropped from the configuration, returning what to store in state.
 //
-// pushTarget names the environment this apply pushes into, or is empty. Its
-// autoscaling, backpressure and schedules go with the push rather than being
-// written here, and are returned for the caller to send. Its promotion settings
-// are written here if it exists, so the push's promotion uses them. If it does not
-// exist it is left to the push to create, and has no entry in the returned map.
+// pushTargets names the environments this apply pushes into. Their autoscaling,
+// backpressure and schedules go with the push rather than being written here,
+// and are returned, keyed by environment, for the caller to send. Their
+// promotion settings are written here for those that exist, so each push's
+// promotion uses them. One that does not exist is left to its push to create,
+// and has no entry in the returned map of environments.
 func (r *modelResource) reconcileEnvironments(
 	ctx context.Context,
 	modelID string,
 	planned, prior types.Map,
 	deleteRemoved bool,
-	pushTarget string,
-) (types.Map, *modelPushTarget, diag.Diagnostics) {
+	pushTargets map[string]bool,
+) (types.Map, map[string]*modelPushTarget, diag.Diagnostics) {
 	environmentType := modelEnvironmentObjectType()
 
 	plannedEntries, diags := modelEnvironmentEntries(ctx, planned)
@@ -1129,7 +1341,7 @@ func (r *modelResource) reconcileEnvironments(
 		return types.MapNull(environmentType), nil, diags
 	}
 
-	var target *modelPushTarget
+	targets := map[string]*modelPushTarget{}
 	entries := make(map[string]modelEnvironmentModel, len(plannedEntries))
 	for _, name := range modelSortedNames(plannedEntries) {
 		plannedEntry := plannedEntries[name]
@@ -1141,8 +1353,9 @@ func (r *modelResource) reconcileEnvironments(
 			return types.MapNull(environmentType), nil, diags
 		}
 
-		if name == pushTarget {
-			target = &modelPushTarget{existed: found, changes: changes}
+		if pushTargets[name] {
+			target := &modelPushTarget{existed: found, changes: changes}
+			targets[name] = target
 			if !found {
 				continue
 			}
@@ -1167,9 +1380,9 @@ func (r *modelResource) reconcileEnvironments(
 			changes = modelEnvironmentChanges{schedules: changes.schedules}
 		}
 		if changes != (modelEnvironmentChanges{}) {
-			// The push into pushTarget starts its own promotion, which uses these
+			// A push into this environment starts its own promotion, which uses these
 			// settings, so only another environment's running promotion can miss them.
-			if changes.promotion != nil && environment.InProgressPromotion != nil && name != pushTarget {
+			if changes.promotion != nil && environment.InProgressPromotion != nil && !pushTargets[name] {
 				diags.AddWarning(
 					fmt.Sprintf("Promotion in progress on environment %q", name),
 					"Promotion settings are being changed while a promotion is in flight, so the promotion "+
@@ -1261,11 +1474,42 @@ func (r *modelResource) reconcileEnvironments(
 	}
 
 	if planned.IsNull() {
-		return types.MapNull(environmentType), target, diags
+		return types.MapNull(environmentType), targets, diags
 	}
 	environments, environmentsDiags := types.MapValueFrom(ctx, environmentType, entries)
 	diags.Append(environmentsDiags...)
-	return environments, target, diags
+	return environments, targets, diags
+}
+
+// modelPushTargetDeployed reports whether something is already deployed where a
+// push points, which is what decides whether a newly added push deploys: the
+// environment's current deployment, or one being promoted into it. A push
+// without an environment points at the model as a whole, which already exists
+// here, so it always reads as deployed.
+//
+// A deployment's environment is only set while an environment currently serves
+// it, so "a deployment outside every environment" would also match every older
+// deployment an environment has since replaced, and would be no more useful
+// than the model existing while being harder to explain.
+func (r *modelResource) modelPushTargetDeployed(
+	ctx context.Context,
+	modelID string,
+	push modelPushModel,
+) (bool, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if !modelIsSet(push.Environment) {
+		return true, diags
+	}
+	environment, err := r.client.API().GetModelsEnvironmentsEnvName(ctx, modelID, push.Environment.ValueString())
+	if err != nil {
+		if modelIsNotFound(err) {
+			return false, diags
+		}
+		diags.AddError(
+			fmt.Sprintf("Unable to read Baseten environment %q", push.Environment.ValueString()), err.Error())
+		return false, diags
+	}
+	return environment.CurrentDeployment != nil || environment.CandidateDeployment != nil, diags
 }
 
 // fetchEnvironments reads the named environments, leaving out any that do not

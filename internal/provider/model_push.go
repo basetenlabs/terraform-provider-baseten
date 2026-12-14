@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,7 +18,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"gopkg.in/yaml.v3"
 )
 
@@ -39,29 +37,31 @@ const (
 	modelPushWarmupTimeout = 30 * time.Second
 )
 
-// modelPushModel describes a push and its arguments rather than desired state,
-// which is what lets the rule for when it runs fit in a sentence: a push happens
-// when the model source changes or when Triggers changes, and nothing else causes
-// one. Every other attribute is an argument the next push will use, the same way
-// the Baseten CLI's flags apply to the push being run rather than to the
-// deployment already serving.
+// modelPushModel describes one entry of pushes and its arguments rather than
+// desired state, which is what lets the rule for when it runs fit in a sentence:
+// an entry pushes when it is first added and nothing is deployed where it points
+// yet, when the model source changes, or when Triggers changes. Every other
+// attribute is an argument the next push will use, the same way the Baseten CLI's
+// flags apply to the push being run rather than to the deployment already
+// serving.
 //
-// Notably Environment does not push. Changing it reads as a promotion to whoever
-// writes it, and a promotion is not what a push does, so acting on it would
-// surprise people in the more expensive direction.
+// Environment is the entry's identity rather than an argument: entries are
+// matched to prior state by it, so reordering pushes changes nothing, and
+// changing it removes one entry and adds another.
 type modelPushModel struct {
-	ConfigDir               types.String  `tfsdk:"config_dir"`
-	Config                  types.Dynamic `tfsdk:"config"`
-	SourceHash              types.String  `tfsdk:"source_hash"`
-	Triggers                types.Map     `tfsdk:"triggers"`
-	Environment             types.String  `tfsdk:"environment"`
-	Region                  types.String  `tfsdk:"region"`
-	DeploymentName          types.String  `tfsdk:"deployment_name"`
-	Labels                  types.Map     `tfsdk:"labels"`
-	Wait                    types.Bool    `tfsdk:"wait"`
-	DeployTimeoutMinutes    types.Int64   `tfsdk:"deploy_timeout_minutes"`
-	PreserveEnvInstanceType types.Bool    `tfsdk:"preserve_env_instance_type"`
-	PromotionOverride       types.Object  `tfsdk:"promotion_settings_override"`
+	ConfigDir               types.String `tfsdk:"config_dir"`
+	Config                  types.String `tfsdk:"config"`
+	SourceHash              types.String `tfsdk:"source_hash"`
+	Triggers                types.Map    `tfsdk:"triggers"`
+	Environment             types.String `tfsdk:"environment"`
+	Region                  types.String `tfsdk:"region"`
+	DeploymentName          types.String `tfsdk:"deployment_name"`
+	Labels                  types.Map    `tfsdk:"labels"`
+	Wait                    types.Bool   `tfsdk:"wait"`
+	DeployTimeoutMinutes    types.Int64  `tfsdk:"deploy_timeout_minutes"`
+	PreserveEnvInstanceType types.Bool   `tfsdk:"preserve_env_instance_type"`
+	PromotionOverride       types.Object `tfsdk:"promotion_settings_override"`
+	DeploymentID            types.String `tfsdk:"deployment_id"`
 }
 
 func modelPushSchemaAttributes() map[string]schema.Attribute {
@@ -72,12 +72,15 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 				"`source_hash` is set. A `.truss_ignore` file in the directory decides what is uploaded.",
 			Optional: true,
 		},
-		"config": schema.DynamicAttribute{
-			MarkdownDescription: "Model configuration written inline, accepting any field `config.yaml` " +
-				"accepts. Set this or `config_dir`. **Editing it pushes a new deployment**, unless `source_hash` " +
-				"is set. Shorthand for a directory holding only this configuration, so it suits models built " +
-				"from configuration alone and cannot carry model code. `model_name` is filled in from the " +
-				"resource, and comments are not preserved. See the " +
+		// A string rather than a dynamic object because the framework does not
+		// allow a dynamic attribute anywhere inside a list such as pushes.
+		"config": schema.StringAttribute{
+			MarkdownDescription: "Model configuration written inline as YAML, accepting any field `config.yaml` " +
+				"accepts. Write it with `yamlencode`: `config = yamlencode({ ... })`. JSON works too, since it " +
+				"is valid YAML. Set this or `config_dir`. **Editing what it says pushes a new deployment**, " +
+				"unless `source_hash` is set. Reformatting the same configuration does not. Shorthand for a " +
+				"directory holding only this configuration, so it suits models built from configuration alone " +
+				"and cannot carry model code. `model_name` is filled in from the resource. See the " +
 				"[configuration reference](https://docs.baseten.co/reference/truss-configuration).",
 			Optional: true,
 		},
@@ -103,16 +106,20 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 			ElementType: types.StringType,
 		},
 		"environment": schema.StringAttribute{
-			MarkdownDescription: "Environment the next push deploys into. A push to `production`, which every " +
-				"model has, or with this unset, always has an environment to land in. So does a push to an " +
-				"environment configured in `environments`: the push creates it when the model does not have " +
-				"it yet, which is what lets one apply create a model and push straight into a new " +
-				"environment. Any other environment must already exist on the model, or the push fails.\n\n" +
+			MarkdownDescription: "Environment this push deploys into, the same way `--environment` applies to " +
+				"`baseten model push`. Leave unset to push a deployment outside any environment. Required on " +
+				"every entry when `pushes` has more than one, and no two entries may share an environment.\n\n" +
+				"A push to `production`, which every model has, or with this unset, always has somewhere to " +
+				"land. So does a push to an environment configured in `environments`: the push creates it when " +
+				"the model does not have it yet, which is what lets one apply create a model and push straight " +
+				"into a new environment. Any other environment must already exist on the model, or the push " +
+				"fails.\n\n" +
 				"When the environment is configured in `environments`, its settings go with the push and land " +
 				"when the promotion completes. Each setting there says how.\n\n" +
-				"Changing this does not push, and does not move the deployment already running. It applies to " +
-				"the next push, the same way `--environment` applies to `baseten model push`. To move what is " +
-				"deployed now, promote it outside Terraform.",
+				"This identifies the entry: entries are matched to what Terraform recorded by environment, so " +
+				"reordering `pushes` changes nothing. Changing it is the same as removing this entry and adding " +
+				"a new one. The deployment already running in the old environment is left alone, and the new " +
+				"entry pushes if nothing is deployed in its environment yet.",
 			Optional: true,
 		},
 		"region": schema.StringAttribute{
@@ -125,8 +132,9 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 		"wait": schema.BoolAttribute{
 			MarkdownDescription: "Whether to wait for a pushed deployment to finish deploying, failing the " +
 				"apply if it does not become active. Defaults to false, which returns as soon as the deployment " +
-				"is created, so a later build failure surfaces as drift rather than an apply error. The " +
-				"resource-level `timeouts` block bounds the wait.\n\n" +
+				"is created, so a later build failure surfaces as drift rather than an apply error. Pushes run " +
+				"one at a time in the order written, so a push that waits holds up the ones after it. The " +
+				"resource-level `timeouts` block bounds the whole apply, every push and wait included.\n\n" +
 				"Changing this does not push. It applies to the next push.",
 			Optional: true,
 		},
@@ -166,6 +174,15 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 			Optional:   true,
 			Attributes: modelPromotionSchemaAttributes(false),
 		},
+		// No UseStateForUnknown: plan modifiers on a list element see the prior
+		// state at the same index, which after a reorder is a different entry.
+		// ModifyPlan sets this from the entry matched by environment instead.
+		"deployment_id": schema.StringAttribute{
+			MarkdownDescription: "Unique identifier of the deployment this push last created. Null until " +
+				"Terraform pushes, including after taking over a model or environment that was already " +
+				"deployed, and never reflects a deployment created outside Terraform.",
+			Computed: true,
+		},
 	}
 }
 
@@ -173,8 +190,27 @@ func modelPushObjectType() types.ObjectType {
 	return types.ObjectType{AttrTypes: attrTypesOf(modelPushSchemaAttributes())}
 }
 
-func modelPushPath(attribute string) path.Path {
-	return path.Root("push").AtName(attribute)
+// modelPushesPath is the path of one entry of pushes.
+func modelPushesPath(index int) path.Path {
+	return path.Root("pushes").AtListIndex(index)
+}
+
+// modelPushKey is what identifies a push among pushes: its environment, or empty
+// for a push into no environment. The environment has to be known.
+func modelPushKey(push modelPushModel) string {
+	return push.Environment.ValueString()
+}
+
+// modelPushDescription names a push in messages, which is the only way to tell
+// entries apart once there is more than one.
+func modelPushDescription(push modelPushModel) string {
+	if push.Environment.IsUnknown() {
+		return "The push"
+	}
+	if modelPushKey(push) == "" {
+		return "The push without an environment"
+	}
+	return fmt.Sprintf("The push into environment %q", modelPushKey(push))
 }
 
 // modelPushDeploys reports whether the difference between two pushes deploys
@@ -188,12 +224,12 @@ func modelPushDeploys(planned, prior modelPushModel) bool {
 }
 
 // modelPushDeferredChanges names the arguments that changed without a push to
-// carry them, so a plan never silently drops an edit.
+// carry them, so a plan never silently drops an edit. Environment is not one of
+// them: it is what matched the two pushes, so it cannot differ.
 func modelPushDeferredChanges(planned, prior modelPushModel) []string {
 	changed := map[string]bool{
 		"deploy_timeout_minutes":      !planned.DeployTimeoutMinutes.Equal(prior.DeployTimeoutMinutes),
 		"deployment_name":             !planned.DeploymentName.Equal(prior.DeploymentName),
-		"environment":                 !planned.Environment.Equal(prior.Environment),
 		"labels":                      !planned.Labels.Equal(prior.Labels),
 		"preserve_env_instance_type":  !planned.PreserveEnvInstanceType.Equal(prior.PreserveEnvInstanceType),
 		"promotion_settings_override": !planned.PromotionOverride.Equal(prior.PromotionOverride),
@@ -262,35 +298,52 @@ func modelPushPromotionOverride(settings *managementapi.UpdateModelPromotionSett
 
 // modelPushResolveSource reads the configuration and prepares everything needed
 // to hash or push it. modelName fills in the configuration's model_name, and may
-// be empty when only the hash is wanted, since the hash never depends on it.
-func modelPushResolveSource(ctx context.Context, push modelPushModel, modelName string) (*modelPushSource, diag.Diagnostics) {
+// be empty when only the hash is wanted, since the hash never depends on it. at
+// is the entry's path, which errors are attached to.
+func modelPushResolveSource(
+	ctx context.Context,
+	push modelPushModel,
+	modelName string,
+	at path.Path,
+) (*modelPushSource, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	source := &modelPushSource{}
 
 	switch {
 	case modelIsSet(push.ConfigDir):
 		if err := modelPushReadConfigDir(push.ConfigDir.ValueString(), &source.options); err != nil {
-			diags.AddAttributeError(modelPushPath("config_dir"), "Unable to read the model configuration", err.Error())
+			diags.AddAttributeError(at.AtName("config_dir"), "Unable to read the model configuration", err.Error())
 			return nil, diags
 		}
 	case modelIsSet(push.Config):
-		config, configDiags := modelPushDynamicToConfig(ctx, push.Config)
-		diags.Append(configDiags...)
-		if diags.HasError() {
+		var config map[string]any
+		if err := yaml.Unmarshal([]byte(push.Config.ValueString()), &config); err != nil {
+			diags.AddAttributeError(
+				at.AtName("config"),
+				"Unable to read the model configuration",
+				fmt.Sprintf("config has to be a YAML mapping of configuration fields: %v", err),
+			)
 			return nil, diags
 		}
+		if config == nil {
+			config = map[string]any{}
+		}
 		source.options.Config = config
+		// Kept verbatim for display and download, as for a config.yaml, so
+		// comments in a heredoc survive. The hash uses the parsed configuration.
+		source.options.RawConfig = push.Config.ValueString()
 
 		hashes, err := modelPushInlineHashes(config)
 		if err != nil {
-			diags.AddAttributeError(modelPushPath("config"), "Unable to hash the model configuration", err.Error())
+			diags.AddAttributeError(at.AtName("config"), "Unable to hash the model configuration", err.Error())
 			return nil, diags
 		}
 		source.inlineHashes = &hashes
 	default:
-		diags.AddError(
+		diags.AddAttributeError(
+			at,
 			"Missing model configuration",
-			"Set push.config_dir or push.config so the provider knows what to deploy.",
+			"Set config_dir or config so the provider knows what to deploy.",
 		)
 		return nil, diags
 	}
@@ -318,7 +371,7 @@ func modelPushResolveSource(ctx context.Context, push modelPushModel, modelName 
 	if source.inlineHashes != nil {
 		dir, err := os.MkdirTemp("", "baseten-model-config-*")
 		if err != nil {
-			diags.AddAttributeError(modelPushPath("config"), "Unable to prepare the inline configuration", err.Error())
+			diags.AddAttributeError(at.AtName("config"), "Unable to prepare the inline configuration", err.Error())
 			return nil, diags
 		}
 		source.removeSynthesizedDir = func() { _ = os.RemoveAll(dir) }
@@ -329,7 +382,7 @@ func modelPushResolveSource(ctx context.Context, push modelPushModel, modelName 
 		}
 		if err != nil {
 			source.Close()
-			diags.AddAttributeError(modelPushPath("config"), "Unable to prepare the inline configuration", err.Error())
+			diags.AddAttributeError(at.AtName("config"), "Unable to prepare the inline configuration", err.Error())
 			return nil, diags
 		}
 		source.options.Archive.Dir = dir
@@ -426,6 +479,7 @@ func (s *modelPushSource) Validate(
 	ctx context.Context,
 	managementClient *client.ManagementClient,
 	modelID, teamID string,
+	at path.Path,
 ) diag.Diagnostics {
 	var diags diag.Diagnostics
 
@@ -437,7 +491,7 @@ func (s *modelPushSource) Validate(
 	options.DryRun = true
 
 	if _, err := managementClient.PushModel(ctx, options); err != nil {
-		diags.AddAttributeError(path.Root("push"), "Baseten rejected the model configuration", err.Error())
+		diags.AddAttributeError(at, "Baseten rejected the model configuration", err.Error())
 	}
 	return diags
 }
@@ -505,8 +559,8 @@ func modelPushWaitForDeployment(
 			diags.AddError(
 				"Timed out waiting for the pushed deployment",
 				fmt.Sprintf("Deployment %s is still deploying at Baseten and keeps going; only the wait "+
-					"stopped. Read it on the next plan, raise the create or update timeout, or set "+
-					"push.wait = false.", deploymentID),
+					"stopped. Read it on the next plan, raise the create or update timeout, which covers every "+
+					"push in the apply, or set wait = false on the push.", deploymentID),
 			)
 			return lastSeen, diags
 		case <-ticker.C:
@@ -573,110 +627,4 @@ func modelPushReadConfigDir(dir string, options *client.PushModelOptions) error 
 		options.Archive.BundledPackagesDir = modelPushDefaultBundledPkgDir
 	}
 	return nil
-}
-
-// modelPushDynamicToConfig converts an inline configuration for the wire. The
-// stored value stays exactly as it was planned; this is one-way, since
-// round-tripping through Go collections changes the Terraform type and fails the
-// apply with an inconsistent-result error.
-func modelPushDynamicToConfig(ctx context.Context, config types.Dynamic) (map[string]any, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
-	raw, err := config.UnderlyingValue().ToTerraformValue(ctx)
-	if err != nil {
-		diags.AddAttributeError(modelPushPath("config"), "Unable to read the model configuration", err.Error())
-		return nil, diags
-	}
-	converted, err := modelPushValueToGo(raw, tftypes.NewAttributePath())
-	if err != nil {
-		diags.AddAttributeError(modelPushPath("config"), "Unable to convert the model configuration", err.Error())
-		return nil, diags
-	}
-	fields, ok := converted.(map[string]any)
-	if !ok {
-		diags.AddAttributeError(
-			modelPushPath("config"),
-			"Model configuration must be an object",
-			fmt.Sprintf("push.config has to be an object of configuration fields, got %T.", converted),
-		)
-		return nil, diags
-	}
-	return fields, diags
-}
-
-// modelPushValueToGo lowers a Terraform value to the plain Go value the API
-// takes, following the same shape as terraform-provider-kubernetes's
-// payload.FromTFValue. Going through tftypes rather than the framework's types
-// means collections collapse into two cases instead of five, and the attribute
-// path makes an error name the offending key.
-//
-// Unknown values are rejected: a push only happens once everything is resolved.
-func modelPushValueToGo(value tftypes.Value, at *tftypes.AttributePath) (any, error) {
-	if !value.IsKnown() {
-		return nil, at.NewErrorf("value is not known yet")
-	}
-	if value.IsNull() {
-		return nil, nil
-	}
-
-	valueType := value.Type()
-	switch {
-	case valueType.Is(tftypes.Bool):
-		var converted bool
-		err := value.As(&converted)
-		return converted, err
-
-	case valueType.Is(tftypes.String):
-		var converted string
-		err := value.As(&converted)
-		return converted, err
-
-	// Whole numbers stay whole, so a replica count serializes as 3 rather than
-	// 3.0 and the configuration Baseten sees matches what was written.
-	case valueType.Is(tftypes.Number):
-		var number *big.Float
-		if err := value.As(&number); err != nil {
-			return nil, err
-		}
-		if number.IsInt() {
-			if whole, accuracy := number.Int64(); accuracy == big.Exact {
-				return whole, nil
-			}
-		}
-		converted, _ := number.Float64()
-		return converted, nil
-
-	case valueType.Is(tftypes.List{}), valueType.Is(tftypes.Set{}), valueType.Is(tftypes.Tuple{}):
-		var elements []tftypes.Value
-		if err := value.As(&elements); err != nil {
-			return nil, err
-		}
-		converted := make([]any, 0, len(elements))
-		for index, element := range elements {
-			lowered, err := modelPushValueToGo(element, at.WithElementKeyInt(index))
-			if err != nil {
-				return nil, err
-			}
-			converted = append(converted, lowered)
-		}
-		return converted, nil
-
-	case valueType.Is(tftypes.Map{}), valueType.Is(tftypes.Object{}):
-		var elements map[string]tftypes.Value
-		if err := value.As(&elements); err != nil {
-			return nil, err
-		}
-		converted := make(map[string]any, len(elements))
-		for name, element := range elements {
-			lowered, err := modelPushValueToGo(element, at.WithElementKeyString(name))
-			if err != nil {
-				return nil, err
-			}
-			converted[name] = lowered
-		}
-		return converted, nil
-
-	default:
-		return nil, at.NewErrorf("cannot convert a %s to a configuration value", valueType)
-	}
 }

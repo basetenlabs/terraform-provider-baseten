@@ -71,9 +71,9 @@ type modelRollingDeployModel struct {
 // modelPushedSettingDescription ends the description of each environment setting
 // that goes with a push into the environment rather than being written to it.
 const modelPushedSettingDescription = "\n\nWritten to the environment when the apply runs, except when the " +
-	"apply pushes into this environment through `push.environment`. Then it goes with the push: the new " +
-	"deployment starts with it, and the environment takes it when the promotion completes, not when " +
-	"`push.wait` returns. Until then a plan shows it as a change."
+	"apply pushes into this environment through an entry of `pushes`. Then it goes with the push: the new " +
+	"deployment starts with it, and the environment takes it when the promotion completes, not when the " +
+	"push's `wait` returns. Until then a plan shows it as a change."
 
 func modelEnvironmentSchemaAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
@@ -100,7 +100,7 @@ func modelEnvironmentSchemaAttributes() map[string]schema.Attribute {
 			MarkdownDescription: "Promotion settings for the environment. Attributes left out keep their " +
 				"current values rather than resetting to Baseten's defaults.\n\n" +
 				"Written to the environment when the apply runs. When the apply pushes into this environment " +
-				"through `push.environment`, they are written before the push so its promotion uses them. If " +
+				"through a push's `environment`, they are written before the push so its promotion uses them. If " +
 				"the push creates the environment or the model, they go with the push as its " +
 				"`promotion_settings_override` instead, unless that is set, and are written after.",
 			Optional:   true,

@@ -1,4 +1,4 @@
-# Adopted mode: no push block, so the model has to already exist and Terraform
+# Adopted mode: no pushes, so the model has to already exist and Terraform
 # manages only its settings. Destroying this forgets the model, never deletes it.
 resource "baseten_model" "qwen_2_5_3b" {
   name = "Qwen-2.5-3B"

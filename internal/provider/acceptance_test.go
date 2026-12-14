@@ -12,6 +12,7 @@ import (
 
 	"github.com/basetenlabs/baseten-go/client"
 	"github.com/basetenlabs/baseten-go/client/managementapi"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
 // accCleanupTimeout bounds the out-of-band teardown, which runs after the test
@@ -51,8 +52,13 @@ const accModelPy = `class Model:
         return {"got request": request}
 `
 
+// accPushPath is the state path of an attribute of one entry of pushes.
+func accPushPath(index int, attribute string) tfjsonpath.Path {
+	return tfjsonpath.New("pushes").AtSliceIndex(index).AtMapKey(attribute)
+}
+
 // writeAccModelSource materializes the baked-in model source and returns its
-// directory, which the configuration passes as push.config_dir. Baking the
+// directory, which the configuration passes as a push's config_dir. Baking the
 // source into the test binary rather than committing a fixture directory keeps
 // the pushed artifact and the test that asserts on it in one place.
 func writeAccModelSource(t *testing.T, modelName string) string {

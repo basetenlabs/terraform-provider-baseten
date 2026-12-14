@@ -442,7 +442,7 @@ func TestModelResourceReconcileSkipsProductionDeletion(t *testing.T) {
 	})
 	planned := testModelEnvironments(t, map[string]modelEnvironmentModel{})
 
-	_, _, diags := r.reconcileEnvironments(t.Context(), "model-1", planned, prior, true, "")
+	_, _, diags := r.reconcileEnvironments(t.Context(), "model-1", planned, prior, true, nil)
 	if diags.HasError() {
 		t.Fatalf("got diagnostics %v, want none", diags)
 	}
@@ -574,10 +574,10 @@ func TestModelResourceUpdateFailedPushKeepsSourceHash(t *testing.T) {
 		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		DeploymentID:                  types.StringValue("deployment-1"),
-		Push: testModelPushObject(t, modelPushModel{
-			ConfigDir:  types.StringValue(dir),
-			SourceHash: types.StringValue("hash-pushed"),
+		Pushes: testModelPushes(t, modelPushModel{
+			ConfigDir:    types.StringValue(dir),
+			SourceHash:   types.StringValue("hash-pushed"),
+			DeploymentID: types.StringValue("deployment-1"),
 		}),
 		Environments: testModelEnvironments(t, map[string]modelEnvironmentModel{
 			"production": {
@@ -590,10 +590,10 @@ func TestModelResourceUpdateFailedPushKeepsSourceHash(t *testing.T) {
 	// The plan carries the edited source's hash and, because it plans to push,
 	// an unknown deployment_id, which is what ModifyPlan settles.
 	planned := prior
-	planned.DeploymentID = types.StringUnknown()
-	planned.Push = testModelPushObject(t, modelPushModel{
-		ConfigDir:  types.StringValue(dir),
-		SourceHash: types.StringValue("hash-edited"),
+	planned.Pushes = testModelPushes(t, modelPushModel{
+		ConfigDir:    types.StringValue(dir),
+		SourceHash:   types.StringValue("hash-edited"),
+		DeploymentID: types.StringUnknown(),
 	})
 	planned.Environments = testModelEnvironments(t, map[string]modelEnvironmentModel{
 		"production": {
@@ -621,20 +621,18 @@ func TestModelResourceUpdateFailedPushKeepsSourceHash(t *testing.T) {
 	if diags := resp.State.Get(t.Context(), &got); diags.HasError() {
 		t.Fatalf("reading resulting state: %v", diags)
 	}
-	gotPush, hasPush, diags := modelPushEntry(t.Context(), got.Push)
-	if diags.HasError() {
-		t.Fatalf("reading push from state: %v", diags)
+	gotPushes := testModelPushEntries(t, got)
+	if len(gotPushes) != 1 {
+		t.Fatalf("got %d pushes in state, want the prior one", len(gotPushes))
 	}
-	if !hasPush {
-		t.Fatal("got no push in state, want the prior one")
-	}
+	gotPush := gotPushes[0]
 	if gotPush.SourceHash.ValueString() != "hash-pushed" {
 		t.Errorf("got source_hash %q, want the last pushed %q: the next plan would read the source as "+
 			"unchanged and never retry the push", gotPush.SourceHash.ValueString(), "hash-pushed")
 	}
 	// The deployment already serving is untouched, so state still names it.
-	if got.DeploymentID.ValueString() != "deployment-1" {
-		t.Errorf("got deployment_id %q, want the prior %q", got.DeploymentID.ValueString(), "deployment-1")
+	if gotPush.DeploymentID.ValueString() != "deployment-1" {
+		t.Errorf("got deployment_id %q, want the prior %q", gotPush.DeploymentID.ValueString(), "deployment-1")
 	}
 
 	entries, diags := modelEnvironmentEntries(t.Context(), got.Environments)
@@ -681,19 +679,19 @@ func TestModelResourceUpdateDeployedPushRecordsFailedWait(t *testing.T) {
 		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		DeploymentID:                  types.StringValue("deployment-1"),
-		Push: testModelPushObject(t, modelPushModel{
-			ConfigDir:  types.StringValue(dir),
-			SourceHash: types.StringValue("hash-pushed"),
-			Wait:       types.BoolValue(true),
+		Pushes: testModelPushes(t, modelPushModel{
+			ConfigDir:    types.StringValue(dir),
+			SourceHash:   types.StringValue("hash-pushed"),
+			Wait:         types.BoolValue(true),
+			DeploymentID: types.StringValue("deployment-1"),
 		}),
 	}
 	planned := prior
-	planned.DeploymentID = types.StringUnknown()
-	planned.Push = testModelPushObject(t, modelPushModel{
-		ConfigDir:  types.StringValue(dir),
-		SourceHash: types.StringValue("hash-edited"),
-		Wait:       types.BoolValue(true),
+	planned.Pushes = testModelPushes(t, modelPushModel{
+		ConfigDir:    types.StringValue(dir),
+		SourceHash:   types.StringValue("hash-edited"),
+		Wait:         types.BoolValue(true),
+		DeploymentID: types.StringUnknown(),
 	})
 
 	priorValue := testModelValue(t, modelSchema, prior)
@@ -711,24 +709,19 @@ func TestModelResourceUpdateDeployedPushRecordsFailedWait(t *testing.T) {
 	if diags := resp.State.Get(t.Context(), &got); diags.HasError() {
 		t.Fatalf("reading resulting state: %v", diags)
 	}
-	gotPush, _, diags := modelPushEntry(t.Context(), got.Push)
-	if diags.HasError() {
-		t.Fatalf("reading push from state: %v", diags)
-	}
+	gotPush := testModelPushEntries(t, got)[0]
 	if gotPush.SourceHash.ValueString() != "hash-edited" {
 		t.Errorf("got source_hash %q, want the pushed %q: the source was deployed, so pushing it again "+
 			"would deploy a duplicate", gotPush.SourceHash.ValueString(), "hash-edited")
 	}
-	if got.DeploymentID.ValueString() != "deployment-2" {
-		t.Errorf("got deployment_id %q, want the created %q", got.DeploymentID.ValueString(), "deployment-2")
+	if gotPush.DeploymentID.ValueString() != "deployment-2" {
+		t.Errorf("got deployment_id %q, want the created %q", gotPush.DeploymentID.ValueString(), "deployment-2")
 	}
 }
 
-// TestModelResourceModifyPlanRemovingPushNullsDeploymentID covers the plan
-// promising what the apply does. deployment_id is Computed, so Terraform carries
-// the prior value into the plan, and an apply that nulls it without the plan
-// saying so fails with an inconsistent result.
-func TestModelResourceModifyPlanRemovingPushNullsDeploymentID(t *testing.T) {
+// TestModelResourceModifyPlanRemovingPushesWarns covers dropping pushes, which
+// moves the model back to adopted and deletes nothing, being announced.
+func TestModelResourceModifyPlanRemovingPushesWarns(t *testing.T) {
 	dir := testModelDir(t, map[string]string{"config.yaml": "model_name: whisper\n"})
 
 	r, _, modelSchema := testModelResource(t, nil)
@@ -739,15 +732,13 @@ func TestModelResourceModifyPlanRemovingPushNullsDeploymentID(t *testing.T) {
 		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		DeploymentID:                  types.StringValue("deployment-1"),
-		Push: testModelPushObject(t, modelPushModel{
-			ConfigDir:  types.StringValue(dir),
-			SourceHash: types.StringValue("hash-pushed"),
+		Pushes: testModelPushes(t, modelPushModel{
+			ConfigDir:    types.StringValue(dir),
+			SourceHash:   types.StringValue("hash-pushed"),
+			DeploymentID: types.StringValue("deployment-1"),
 		}),
 	})}
 
-	// The configuration dropped push. Everything else, including deployment_id,
-	// comes through the plan as prior state had it.
 	config := tfsdk.Config{Schema: modelSchema, Raw: testModelValue(t, modelSchema, modelResourceModel{
 		Name:                          types.StringValue("whisper"),
 		DeletionProtection:            types.BoolValue(true),
@@ -759,7 +750,6 @@ func TestModelResourceModifyPlanRemovingPushNullsDeploymentID(t *testing.T) {
 		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		DeploymentID:                  types.StringValue("deployment-1"),
 	})}
 
 	resp := &fwresource.ModifyPlanResponse{Plan: plan}
@@ -770,14 +760,6 @@ func TestModelResourceModifyPlanRemovingPushNullsDeploymentID(t *testing.T) {
 	}
 	if got := testDiagnosticsText(resp.Diagnostics.Warnings()); !strings.Contains(got, "no longer Terraform-managed") {
 		t.Errorf("got warnings %q, want one saying the model is no longer managed", got)
-	}
-
-	var planned modelResourceModel
-	if diags := resp.Plan.Get(t.Context(), &planned); diags.HasError() {
-		t.Fatalf("reading resulting plan: %v", diags)
-	}
-	if !planned.DeploymentID.IsNull() {
-		t.Errorf("got planned deployment_id %v, want null to match what the apply writes", planned.DeploymentID)
 	}
 }
 
@@ -841,8 +823,9 @@ func TestModelResourceModifyPlanWarnings(t *testing.T) {
 }
 
 // TestModelResourceCreateTakesOverExistingModel covers managed mode meeting a
-// model that already exists: it is taken over at whatever is deployed, and the
-// local hash is recorded as the starting point rather than pushed.
+// model that already has a deployment where the push points: it is taken over
+// at whatever is deployed, and the local hash is recorded as the starting point
+// rather than pushed.
 //
 // It is also how a create whose push failed recovers. Terraform records nothing
 // for a failed create, so the model that push created is untracked, and the next
@@ -865,7 +848,7 @@ func TestModelResourceCreateTakesOverExistingModel(t *testing.T) {
 		Name:                          types.StringValue("whisper"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		Push: testModelPushObject(t, modelPushModel{
+		Pushes: testModelPushes(t, modelPushModel{
 			ConfigDir:  types.StringValue(dir),
 			SourceHash: types.StringValue("hash-local"),
 		}),
@@ -888,13 +871,10 @@ func TestModelResourceCreateTakesOverExistingModel(t *testing.T) {
 	if got.ID.ValueString() != "model-1" {
 		t.Errorf("got id %q, want the existing %q", got.ID.ValueString(), "model-1")
 	}
+	gotPush := testModelPushEntries(t, got)[0]
 	// Nothing was pushed, so no deployment is Terraform's.
-	if !got.DeploymentID.IsNull() {
-		t.Errorf("got deployment_id %v, want null", got.DeploymentID)
-	}
-	gotPush, _, diags := modelPushEntry(t.Context(), got.Push)
-	if diags.HasError() {
-		t.Fatalf("reading push from state: %v", diags)
+	if !gotPush.DeploymentID.IsNull() {
+		t.Errorf("got deployment_id %v, want null", gotPush.DeploymentID)
 	}
 	if gotPush.SourceHash.ValueString() != "hash-local" {
 		t.Errorf("got source_hash %q, want the local %q recorded as the baseline",
@@ -926,7 +906,7 @@ func TestModelResourceCreatePushesNewModel(t *testing.T) {
 		Name:                          types.StringValue("whisper"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		Push: testModelPushObject(t, modelPushModel{
+		Pushes: testModelPushes(t, modelPushModel{
 			ConfigDir:  types.StringValue(dir),
 			SourceHash: types.StringValue("hash-local"),
 		}),
@@ -949,8 +929,8 @@ func TestModelResourceCreatePushesNewModel(t *testing.T) {
 	if got.ID.ValueString() != "model-1" {
 		t.Errorf("got id %q, want %q", got.ID.ValueString(), "model-1")
 	}
-	if got.DeploymentID.ValueString() != "deployment-1" {
-		t.Errorf("got deployment_id %q, want the pushed %q", got.DeploymentID.ValueString(), "deployment-1")
+	if gotID := testModelPushEntries(t, got)[0].DeploymentID.ValueString(); gotID != "deployment-1" {
+		t.Errorf("got deployment_id %q, want the pushed %q", gotID, "deployment-1")
 	}
 }
 
@@ -990,7 +970,7 @@ func TestModelResourceCreatePushCreatesOnlyConfiguredEnvironment(t *testing.T) {
 				DeletionProtection:            types.BoolValue(true),
 				EnvironmentDeletionProtection: types.BoolValue(true),
 				Environments:                  environments,
-				Push: testModelPushObject(t, modelPushModel{
+				Pushes: testModelPushes(t, modelPushModel{
 					ConfigDir:   types.StringValue(dir),
 					SourceHash:  types.StringValue("hash-local"),
 					Environment: types.StringValue("staging"),
@@ -1015,10 +995,11 @@ func TestModelResourceCreatePushCreatesOnlyConfiguredEnvironment(t *testing.T) {
 	}
 }
 
-// TestModelResourceUpdateAddingPushAdoptsSource covers adopted becoming managed.
-// There is no baseline to compare against, so the local hash becomes the
-// baseline and nothing is pushed: what is deployed keeps serving, and the first
-// edit after this pushes.
+// TestModelResourceUpdateAddingPushAdoptsSource covers adopted becoming managed
+// where something is already deployed, which the plan says with a null
+// deployment_id. There is no baseline to compare against, so the local hash
+// becomes the baseline and nothing is pushed: what is deployed keeps serving,
+// and the first edit after this pushes.
 func TestModelResourceUpdateAddingPushAdoptsSource(t *testing.T) {
 	dir := testModelDir(t, map[string]string{"config.yaml": "model_name: whisper\n"})
 
@@ -1034,7 +1015,7 @@ func TestModelResourceUpdateAddingPushAdoptsSource(t *testing.T) {
 		EnvironmentDeletionProtection: types.BoolValue(true),
 	}
 	planned := prior
-	planned.Push = testModelPushObject(t, modelPushModel{
+	planned.Pushes = testModelPushes(t, modelPushModel{
 		ConfigDir:  types.StringValue(dir),
 		SourceHash: types.StringValue("hash-local"),
 	})
@@ -1057,19 +1038,16 @@ func TestModelResourceUpdateAddingPushAdoptsSource(t *testing.T) {
 	if diags := resp.State.Get(t.Context(), &got); diags.HasError() {
 		t.Fatalf("reading resulting state: %v", diags)
 	}
-	gotPush, hasPush, diags := modelPushEntry(t.Context(), got.Push)
-	if diags.HasError() {
-		t.Fatalf("reading push from state: %v", diags)
+	gotPushes := testModelPushEntries(t, got)
+	if len(gotPushes) != 1 {
+		t.Fatalf("got %d pushes in state, want the one just added", len(gotPushes))
 	}
-	if !hasPush {
-		t.Fatal("got no push in state, want the one just added")
-	}
-	if gotPush.SourceHash.ValueString() != "hash-local" {
+	if gotPushes[0].SourceHash.ValueString() != "hash-local" {
 		t.Errorf("got source_hash %q, want the local %q as the new baseline",
-			gotPush.SourceHash.ValueString(), "hash-local")
+			gotPushes[0].SourceHash.ValueString(), "hash-local")
 	}
-	if !got.DeploymentID.IsNull() {
-		t.Errorf("got deployment_id %v, want null: nothing was pushed", got.DeploymentID)
+	if !gotPushes[0].DeploymentID.IsNull() {
+		t.Errorf("got deployment_id %v, want null: nothing was pushed", gotPushes[0].DeploymentID)
 	}
 }
 
@@ -1094,7 +1072,7 @@ func TestModelResourceUpdateEnvironmentFailurePushesNothing(t *testing.T) {
 		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		Push: testModelPushObject(t, modelPushModel{
+		Pushes: testModelPushes(t, modelPushModel{
 			ConfigDir:  types.StringValue(dir),
 			SourceHash: types.StringValue("hash-pushed"),
 		}),
@@ -1107,10 +1085,10 @@ func TestModelResourceUpdateEnvironmentFailurePushesNothing(t *testing.T) {
 		}),
 	}
 	planned := prior
-	planned.DeploymentID = types.StringUnknown()
-	planned.Push = testModelPushObject(t, modelPushModel{
-		ConfigDir:  types.StringValue(dir),
-		SourceHash: types.StringValue("hash-edited"),
+	planned.Pushes = testModelPushes(t, modelPushModel{
+		ConfigDir:    types.StringValue(dir),
+		SourceHash:   types.StringValue("hash-edited"),
+		DeploymentID: types.StringUnknown(),
 	})
 	planned.Environments = testModelEnvironments(t, map[string]modelEnvironmentModel{
 		"production": {
@@ -1139,10 +1117,7 @@ func TestModelResourceUpdateEnvironmentFailurePushesNothing(t *testing.T) {
 	if diags := resp.State.Get(t.Context(), &got); diags.HasError() {
 		t.Fatalf("reading resulting state: %v", diags)
 	}
-	gotPush, _, diags := modelPushEntry(t.Context(), got.Push)
-	if diags.HasError() {
-		t.Fatalf("reading push from state: %v", diags)
-	}
+	gotPush := testModelPushEntries(t, got)[0]
 	if gotPush.SourceHash.ValueString() != "hash-pushed" {
 		t.Errorf("got source_hash %q, want the untouched %q", gotPush.SourceHash.ValueString(), "hash-pushed")
 	}
@@ -1166,7 +1141,7 @@ func TestModelResourceModifyPlanConfiguredSourceHash(t *testing.T) {
 		Name:                          types.StringValue("whisper"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		Push: testModelPushObject(t, modelPushModel{
+		Pushes: testModelPushes(t, modelPushModel{
 			ConfigDir:  types.StringValue(filepath.Join(t.TempDir(), "does-not-exist")),
 			SourceHash: types.StringValue("pinned-2"),
 		}),
@@ -1179,10 +1154,10 @@ func TestModelResourceModifyPlanConfiguredSourceHash(t *testing.T) {
 		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		DeploymentID:                  types.StringValue("deployment-1"),
-		Push: testModelPushObject(t, modelPushModel{
-			ConfigDir:  types.StringValue(filepath.Join(t.TempDir(), "does-not-exist")),
-			SourceHash: types.StringValue("pinned-1"),
+		Pushes: testModelPushes(t, modelPushModel{
+			ConfigDir:    types.StringValue(filepath.Join(t.TempDir(), "does-not-exist")),
+			SourceHash:   types.StringValue("pinned-1"),
+			DeploymentID: types.StringValue("deployment-1"),
 		}),
 	})}
 
@@ -1204,17 +1179,14 @@ func TestModelResourceModifyPlanConfiguredSourceHash(t *testing.T) {
 	if diags := resp.Plan.Get(t.Context(), &planned); diags.HasError() {
 		t.Fatalf("reading resulting plan: %v", diags)
 	}
-	plannedPush, _, diags := modelPushEntry(t.Context(), planned.Push)
-	if diags.HasError() {
-		t.Fatalf("reading push from the plan: %v", diags)
-	}
+	plannedPush := testModelPushEntries(t, planned)[0]
 	if plannedPush.SourceHash.ValueString() != "pinned-2" {
 		t.Errorf("got planned source_hash %q, want the configured %q verbatim",
 			plannedPush.SourceHash.ValueString(), "pinned-2")
 	}
 	// The push replaces what is deployed, so the plan cannot promise the old one.
-	if !planned.DeploymentID.IsUnknown() {
-		t.Errorf("got planned deployment_id %v, want unknown", planned.DeploymentID)
+	if !plannedPush.DeploymentID.IsUnknown() {
+		t.Errorf("got planned deployment_id %v, want unknown", plannedPush.DeploymentID)
 	}
 }
 
@@ -1232,7 +1204,7 @@ func TestModelResourceModifyPlanDryRunCreatesConfiguredEnvironment(t *testing.T)
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
 		Environments:                  testModelEnvironments(t, map[string]modelEnvironmentModel{"staging": {}}),
-		Push: testModelPushObject(t, modelPushModel{
+		Pushes: testModelPushes(t, modelPushModel{
 			ConfigDir:   types.StringValue(dir),
 			Environment: types.StringValue("staging"),
 		}),
@@ -1245,10 +1217,11 @@ func TestModelResourceModifyPlanDryRunCreatesConfiguredEnvironment(t *testing.T)
 		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
 		DeletionProtection:            types.BoolValue(true),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		DeploymentID:                  types.StringValue("deployment-1"),
-		Push: testModelPushObject(t, modelPushModel{
-			ConfigDir:  types.StringValue(dir),
-			SourceHash: types.StringValue("hash-before-the-edit"),
+		Pushes: testModelPushes(t, modelPushModel{
+			ConfigDir:    types.StringValue(dir),
+			SourceHash:   types.StringValue("hash-before-the-edit"),
+			Environment:  types.StringValue("staging"),
+			DeploymentID: types.StringValue("deployment-1"),
 		}),
 	})}
 
@@ -1296,7 +1269,7 @@ func TestModelResourceDeleteManaged(t *testing.T) {
 				CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
 				DeletionProtection:            types.BoolValue(test.protection),
 				EnvironmentDeletionProtection: types.BoolValue(true),
-				Push: testModelPushObject(t, modelPushModel{
+				Pushes: testModelPushes(t, modelPushModel{
 					ConfigDir:  types.StringValue("./whisper"),
 					SourceHash: types.StringValue("hash-pushed"),
 				}),
@@ -1369,7 +1342,7 @@ func TestModelResourceDeleteToleratesMissingModel(t *testing.T) {
 		CreatedAt:                     types.StringValue("2026-08-19T12:00:00Z"),
 		DeletionProtection:            types.BoolValue(false),
 		EnvironmentDeletionProtection: types.BoolValue(true),
-		Push: testModelPushObject(t, modelPushModel{
+		Pushes: testModelPushes(t, modelPushModel{
 			ConfigDir:  types.StringValue("./whisper"),
 			SourceHash: types.StringValue("hash-pushed"),
 		}),
@@ -1572,8 +1545,8 @@ func testModelValue(t *testing.T, modelSchema schema.Schema, model modelResource
 	if model.Environments.ElementType(t.Context()) == nil {
 		model.Environments = types.MapNull(modelEnvironmentObjectType())
 	}
-	if len(model.Push.AttributeTypes(t.Context())) == 0 {
-		model.Push = types.ObjectNull(modelPushObjectType().AttrTypes)
+	if model.Pushes.ElementType(t.Context()) == nil {
+		model.Pushes = types.ListNull(modelPushObjectType())
 	}
 	if len(model.Timeouts.AttributeTypes(t.Context())) == 0 {
 		model.Timeouts = timeouts.Value{
@@ -1599,12 +1572,22 @@ func testModelPlanValue(t *testing.T, modelSchema schema.Schema, model modelReso
 	t.Helper()
 
 	for _, attribute := range []*types.String{
-		&model.ID, &model.Name, &model.TeamID, &model.TeamName,
-		&model.CreatedAt, &model.DeploymentID,
+		&model.ID, &model.Name, &model.TeamID, &model.TeamName, &model.CreatedAt,
 	} {
 		if attribute.IsNull() {
 			*attribute = types.StringUnknown()
 		}
+	}
+	// A create cannot tell whether a push deploys, so ModifyPlan leaves every
+	// deployment_id unknown.
+	if modelIsSet(model.Pushes) {
+		pushes := testModelPushEntries(t, model)
+		for index := range pushes {
+			if pushes[index].DeploymentID.IsNull() {
+				pushes[index].DeploymentID = types.StringUnknown()
+			}
+		}
+		model.Pushes = testModelPushes(t, pushes...)
 	}
 	return testModelValue(t, modelSchema, model)
 }

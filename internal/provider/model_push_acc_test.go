@@ -9,7 +9,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
-	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
 // TestAccModelInlineConfig is the second and last model this suite creates. It
@@ -22,14 +21,13 @@ import (
 // on CPU. The push is not waited, so this costs the time to accept a build
 // rather than to finish one.
 //
-// It also omits push.environment, which is the common case: a deployment that
-// belongs to no environment. Nothing here manages environments either, so this
-// covers a model Terraform deploys to but does not organize.
+// It also omits the push's environment, which is the common case: a deployment
+// that belongs to no environment. Nothing here manages environments either, so
+// this covers a model Terraform deploys to but does not organize.
 //
-// The most valuable assertion is again the implicit one. Storing a dynamic
-// value verbatim is the requirement that makes inline config work at all, since
-// reconstructing it through Go maps turns an HCL tuple into a list and fails the
-// apply, so an empty plan afterwards is what proves the round trip.
+// The most valuable assertion is again the implicit one. The configuration is
+// written with yamlencode and hashed from its parsed content, so an empty plan
+// afterwards is what proves the hash is stable across plans.
 func TestAccModelInlineConfig(t *testing.T) {
 	testAccPreCheck(t)
 
@@ -57,10 +55,10 @@ resource "baseten_model" "inline" {
   name                = %[1]q
   deletion_protection = false
 
-  push = {
+  pushes = [{
     # No model_name: the provider fills it in from the resource, and one that
     # disagrees is rejected.
-    config = {
+    config = yamlencode({
       base_image = {
         image = "python:3.12-slim"
       }
@@ -76,25 +74,15 @@ resource "baseten_model" "inline" {
         memory  = "512Mi"
         use_gpu = false
       }
-    }
-  }
+    })
+  }]
 }
 `, modelName),
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue("baseten_model.inline",
-						tfjsonpath.New("deployment_id"), knownvalue.NotNull()),
+						accPushPath(0, "deployment_id"), knownvalue.NotNull()),
 					statecheck.ExpectKnownValue("baseten_model.inline",
-						tfjsonpath.New("push").AtMapKey("source_hash"), knownvalue.NotNull()),
-					// Held exactly as written, including the number's type,
-					// which is where reconstructing it would go wrong.
-					statecheck.ExpectKnownValue("baseten_model.inline",
-						tfjsonpath.New("push").AtMapKey("config").
-							AtMapKey("docker_server").AtMapKey("server_port"),
-						knownvalue.Int64Exact(8000)),
-					statecheck.ExpectKnownValue("baseten_model.inline",
-						tfjsonpath.New("push").AtMapKey("config").
-							AtMapKey("base_image").AtMapKey("image"),
-						knownvalue.StringExact("python:3.12-slim")),
+						accPushPath(0, "source_hash"), knownvalue.NotNull()),
 				},
 			},
 		},

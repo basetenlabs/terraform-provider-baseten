@@ -3,10 +3,11 @@
 resource "baseten_model" "qwen_2_5_3b" {
   name = "Qwen-2.5-3B"
 
-  push = {
-    # Everything config.yaml accepts. model_name comes from name above, and
-    # editing any of this pushes a new deployment.
-    config = {
+  pushes = [{
+    # Everything config.yaml accepts, as YAML. model_name comes from name
+    # above, and editing any of this pushes a new deployment. A heredoc
+    # works too, and keeps its comments in what Baseten shows.
+    config = yamlencode({
       model_metadata = {
         tags = ["openai-compatible"]
       }
@@ -30,6 +31,6 @@ resource "baseten_model" "qwen_2_5_3b" {
       runtime = {
         predict_concurrency = 256
       }
-    }
-  }
+    })
+  }]
 }

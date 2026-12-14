@@ -1,7 +1,7 @@
 ---
 page_title: "Getting started"
 description: |-
-  Configure the Baseten provider and pick between adopted and managed models.
+  Configure the Baseten provider and manage your first model.
 ---
 
 # Getting started
@@ -32,7 +32,7 @@ model's source and lifetime.
 
 ## Adopted models
 
-Without `push`, the model has to already exist, from `baseten model push` or the
+Without `pushes`, the model has to already exist, from `baseten model push` or the
 dashboard. Terraform manages only the environments the configuration names:
 nothing is created, nothing is deployed, and a destroy forgets the model.
 
@@ -57,18 +57,18 @@ guide.
 
 ## Managed models
 
-With `push`, Terraform owns the model's source and lifetime. It creates the model
-if it does not exist, pushes a new deployment whenever the source changes, and
-can delete the model on destroy once `deletion_protection` is off.
+With `pushes`, Terraform owns the model's source and lifetime. It creates the
+model if it does not exist, pushes a new deployment whenever the source changes,
+and can delete the model on destroy once `deletion_protection` is off.
 
 ```terraform
 resource "baseten_model" "qwen_2_5_3b" {
   name = "Qwen-2.5-3B"
 
-  push = {
+  pushes = [{
     config_dir = "${path.module}/qwen-2.5-3b"
     wait       = true
-  }
+  }]
 }
 ```
 
