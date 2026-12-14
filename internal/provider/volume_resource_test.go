@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -355,10 +356,11 @@ func TestVolumeResourceRead(t *testing.T) {
 	versionPath := testVolumePath + "/versions/@" + testVolumePriorDigest
 
 	tests := []struct {
-		name        string
-		responses   map[string]any
-		wantRemoved bool
-		wantTags    []string
+		name            string
+		responses       map[string]any
+		wantRemoved     bool
+		wantTags        []string
+		wantHashCleared bool
 	}{
 		{name: "VolumeGone", responses: map[string]any{}, wantRemoved: true},
 		{
@@ -367,12 +369,15 @@ func TestVolumeResourceRead(t *testing.T) {
 			wantRemoved: true,
 		},
 		{
+			// Still restorable, so it stays, with the hash cleared so the plan
+			// pushes and the digest kept for that push to restore.
 			name: "VersionTombstoned",
 			responses: map[string]any{
-				"GET " + testVolumePath: managementapi.Volume{},
-				"GET " + versionPath:    managementapi.VolumeVersionDetail{Lifecycle: "TOMBSTONED"},
+				"GET " + testVolumePath: managementapi.Volume{ExpiresAt: &expiresAt},
+				"GET " + versionPath:    managementapi.VolumeVersionDetail{Lifecycle: "TOMBSTONED", Tags: []string{"a"}},
 			},
-			wantRemoved: true,
+			wantTags:        []string{},
+			wantHashCleared: true,
 		},
 		{
 			// Tag a moved elsewhere, so it is dropped for the plan to set again.
@@ -420,6 +425,63 @@ func TestVolumeResourceRead(t *testing.T) {
 			}
 			if gotExpiry, _ := got.ExpiresAt.ValueRFC3339Time(); !gotExpiry.Equal(expiresAt) {
 				t.Errorf("got expires_at %s, want %s", got.ExpiresAt, expiresAt)
+			}
+			if got := testVolumePushOf(t, got).SourceHash.IsNull(); got != test.wantHashCleared {
+				t.Errorf("got source_hash cleared %v, want %v", got, test.wantHashCleared)
+			}
+			if got.Digest.ValueString() != testVolumePriorDigest {
+				t.Errorf("got digest %q, want the prior %q kept", got.Digest.ValueString(), testVolumePriorDigest)
+			}
+		})
+	}
+}
+
+func TestVolumeResourcePushRestoresDeletedVersion(t *testing.T) {
+	restorePath := testVolumePath + "/versions/@" + testVolumePriorDigest + "/restore"
+	tests := []struct {
+		name string
+		// restoreDigest is the digest state recorded, empty on a create.
+		restoreDigest string
+		wantRestores  int
+		wantPushes    int
+		wantErr       string
+	}{
+		{name: "RestoresAndRetries", restoreDigest: testVolumePriorDigest, wantRestores: 1, wantPushes: 2},
+		{name: "NothingToRestore", wantPushes: 1, wantErr: "baseten volume restore"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			r, fake, _, pushes := testVolumeResource(t, map[string]any{
+				"POST " + restorePath: managementapi.RestoreVolumeVersionResponse{},
+			})
+			recordPush := r.push
+			r.push = func(ctx context.Context, opts client.PushVolumeOptions) (*client.PushVolumeResult, error) {
+				result, _ := recordPush(ctx, opts)
+				if len(fake.requestsTo("POST", restorePath)) == 0 {
+					return nil, &client.VolumeError{Reason: volumeReasonInvalidLifecycle, Message: "version is deleted"}
+				}
+				return result, nil
+			}
+
+			model := testVolumeModel(t, t.TempDir())
+			model.Push = testVolumePush(t, t.TempDir(), types.StringValue("hash-1"), nil)
+			diags := r.pushVolume(t.Context(), &model, test.restoreDigest)
+
+			got := testDiagnosticsText(diags)
+			if test.wantErr == "" && diags.HasError() {
+				t.Fatalf("got diagnostics %s, want none", got)
+			}
+			if test.wantErr != "" && !strings.Contains(got, test.wantErr) {
+				t.Fatalf("got diagnostics %q, want one containing %q", got, test.wantErr)
+			}
+			if restores := fake.requestsTo("POST", restorePath); len(restores) != test.wantRestores {
+				t.Errorf("got %d restores, want %d", len(restores), test.wantRestores)
+			}
+			if len(*pushes) != test.wantPushes {
+				t.Errorf("got %d pushes, want %d", len(*pushes), test.wantPushes)
+			}
+			if test.wantErr == "" && model.Digest.ValueString() != testVolumePushedDigest {
+				t.Errorf("got digest %q, want %q", model.Digest.ValueString(), testVolumePushedDigest)
 			}
 		})
 	}
@@ -496,6 +558,16 @@ func TestVolumeDirHash(t *testing.T) {
 		},
 		"Mode": func(t *testing.T, dir string) {
 			if err := os.Chmod(filepath.Join(dir, "a.txt"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"FileSetuid": func(t *testing.T, dir string) {
+			if err := os.Chmod(filepath.Join(dir, "a.txt"), 0o644|fs.ModeSetuid); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"DirSticky": func(t *testing.T, dir string) {
+			if err := os.Chmod(filepath.Join(dir, "sub"), 0o755|fs.ModeSticky); err != nil {
 				t.Fatal(err)
 			}
 		},

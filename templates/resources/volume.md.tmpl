@@ -71,8 +71,8 @@ not necessarily the current head: pushes made outside Terraform move head
 without showing as drift, and Terraform never moves it back. Read the current
 head with the `baseten_volume` data source.
 
-If the version this resource pushed is deleted or expires, the next plan pushes
-again.
+If the version this resource pushed is deleted or expires, the next apply pushes
+again, restoring that version first if the contents are unchanged.
 
 ## Destroying
 

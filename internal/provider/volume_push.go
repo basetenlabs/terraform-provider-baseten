@@ -44,10 +44,14 @@ func volumeHasher() hash.Hash {
 	return blake3.New()
 }
 
+// volumeHashedModeBits are the mode bits a push records: permissions plus
+// setuid, setgid, and sticky.
+const volumeHashedModeBits = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+
 // volumeDirHash identifies a directory's contents the way a push would record
-// them: every entry's relative path and kind, a file's bytes and permission
-// bits, a directory's permission bits, and a symlink's target. Symlinks are not
-// followed, matching the push.
+// them: every entry's relative path and kind, a file's bytes and mode bits, a
+// directory's mode bits, and a symlink's target. Symlinks are not followed,
+// matching the push.
 func volumeDirHash(dir string) (string, error) {
 	// WalkDir does not descend into a root that is itself a symlink.
 	dir, err := filepath.EvalSymlinks(dir)
@@ -91,7 +95,7 @@ func volumeDirHash(dir string) (string, error) {
 			if err != nil {
 				return err
 			}
-			kind, detail = "dir", fmt.Sprintf("%o", info.Mode().Perm())
+			kind, detail = "dir", fmt.Sprintf("%o", info.Mode()&volumeHashedModeBits)
 		case entry.Type().IsRegular():
 			info, err := entry.Info()
 			if err != nil {
@@ -101,7 +105,7 @@ func volumeDirHash(dir string) (string, error) {
 			if err != nil {
 				return err
 			}
-			kind, detail = "file", fmt.Sprintf("%o:%s", info.Mode().Perm(), content)
+			kind, detail = "file", fmt.Sprintf("%o:%s", info.Mode()&volumeHashedModeBits, content)
 		default:
 			return fmt.Errorf("%s is neither a file, a directory, nor a symlink, so it cannot be pushed", rel)
 		}

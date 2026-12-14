@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -24,6 +25,10 @@ import (
 // volumeHeadTag is the reserved tag every push moves. It is not a tag a
 // configuration can set.
 const volumeHeadTag = "head"
+
+// volumeReasonInvalidLifecycle is the volume service's refusal to commit a
+// version that exists but is deleted. baseten-go has no constant for it.
+const volumeReasonInvalidLifecycle client.VolumeErrorReason = "INVALID_LIFECYCLE"
 
 // volumeResource manages a BDN volume by pushing a local directory to it.
 type volumeResource struct {
@@ -311,7 +316,7 @@ func (r *volumeResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
-	resp.Diagnostics.Append(r.pushVolume(ctx, &plan)...)
+	resp.Diagnostics.Append(r.pushVolume(ctx, &plan, "")...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -354,8 +359,8 @@ func (r *volumeResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
-	// The version this resource pushed going away, by deletion or expiry, is
-	// the same as the volume going away: the next apply pushes it again.
+	// The version this resource pushed going away, by deletion or expiry, means
+	// the next apply pushes again. Once purged it is simply gone.
 	version, err := r.client.API().GetVolumesVersionsVolumeVersion(ctx, namespace, name,
 		"@"+state.Digest.ValueString(),
 		managementapi.GetV1VolumesVolumeNamespaceVolumeNameVersionsVolumeVersionParams{Hosting: apiHosting})
@@ -367,9 +372,20 @@ func (r *volumeResource) Read(ctx context.Context, req resource.ReadRequest, res
 		resp.Diagnostics.AddError("Unable to read Baseten volume version", err.Error())
 		return
 	}
+	// Still restorable, so the digest is kept for the push to restore, since
+	// republishing the same content is refused until the version is restored.
+	// Clearing the hash is what makes the plan push.
 	if version.Lifecycle != "ALIVE" {
-		resp.State.RemoveResource(ctx)
-		return
+		var push volumePushModel
+		resp.Diagnostics.Append(state.Push.As(ctx, &push, basetypes.ObjectAsOptions{})...)
+		push.SourceHash = types.StringNull()
+		pushObject, diags := types.ObjectValueFrom(ctx, attrTypesOf(volumePushSchemaAttributes()), push)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		state.Push = pushObject
+		version.Tags = nil
 	}
 
 	// A configured tag that no longer points at this version, because it was
@@ -449,7 +465,7 @@ func (r *volumeResource) Update(ctx context.Context, req resource.UpdateRequest,
 	// The plan left version_ref unknown exactly when this pushes.
 	toSet := planTags
 	if plan.VersionRef.IsUnknown() {
-		resp.Diagnostics.Append(r.pushVolume(ctx, &plan)...)
+		resp.Diagnostics.Append(r.pushVolume(ctx, &plan, state.Digest.ValueString())...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -517,9 +533,11 @@ func (r *volumeResource) Delete(ctx context.Context, req resource.DeleteRequest,
 
 // pushVolume pushes the model's directory with its tags and records the
 // version it published, settling the source hash if the plan could not.
-func (r *volumeResource) pushVolume(ctx context.Context, model *volumeResourceModel) diag.Diagnostics {
+// restoreDigest is the version last pushed, restored if the push is refused
+// for republishing it while deleted.
+func (r *volumeResource) pushVolume(ctx context.Context, model *volumeResourceModel, restoreDigest string) diag.Diagnostics {
 	var diags diag.Diagnostics
-	transferHosting, _, err := volumeHosting(model.Hosting)
+	transferHosting, apiHosting, err := volumeHosting(model.Hosting)
 	if err != nil {
 		diags.AddAttributeError(path.Root("hosting"), "Invalid hosting", err.Error())
 		return diags
@@ -547,12 +565,36 @@ func (r *volumeResource) pushVolume(ctx context.Context, model *volumeResourceMo
 		model.Push = pushObject
 	}
 
-	result, err := r.push(ctx, client.PushVolumeOptions{
-		Ref:       client.VolumeRef{Namespace: model.Namespace.ValueString(), Volume: model.Name.ValueString()},
+	namespace, name := model.Namespace.ValueString(), model.Name.ValueString()
+	options := client.PushVolumeOptions{
+		Ref:       client.VolumeRef{Namespace: namespace, Volume: name},
 		Hosting:   transferHosting,
 		SourceDir: push.Dir.ValueString(),
 		Tags:      tags,
-	})
+	}
+	result, err := r.push(ctx, options)
+	// Republishing content whose version is deleted but still restorable is
+	// refused until it is restored. The digest recorded in state is that
+	// version when the push is re-publishing what Terraform last pushed.
+	var volumeErr *client.VolumeError
+	if errors.As(err, &volumeErr) && volumeErr.Reason == volumeReasonInvalidLifecycle {
+		if restoreDigest == "" {
+			diags.AddError("Unable to push the Baseten volume",
+				fmt.Sprintf("%v\n\nA deleted version of this volume has the same contents and must be restored "+
+					"first. Find it with 'baseten volume versions %s --include-tombstoned' and restore it with "+
+					"'baseten volume restore'.", err, volumeRef(namespace, name, "")))
+			return diags
+		}
+		_, restoreErr := r.client.API().PostVolumesVersionsRestore(ctx, namespace, name, "@"+restoreDigest,
+			managementapi.RestoreVolumeVersionRequest{Hosting: apiHosting})
+		if restoreErr != nil {
+			diags.AddError("Unable to restore the deleted Baseten volume version",
+				fmt.Sprintf("The push was refused because a deleted version has the same contents (%v), and "+
+					"restoring %s failed: %v", err, restoreDigest, restoreErr))
+			return diags
+		}
+		result, err = r.push(ctx, options)
+	}
 	if err != nil {
 		diags.AddError("Unable to push the Baseten volume", err.Error())
 		return diags
