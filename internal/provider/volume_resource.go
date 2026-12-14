@@ -262,7 +262,7 @@ func (r *volumeResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	// A configured source_hash is taken verbatim, which is the point of setting
 	// it: the directory is not read.
 	switch {
-	case modelIsSet(configPush.SourceHash):
+	case !configPush.SourceHash.IsNull():
 		push.SourceHash = configPush.SourceHash
 	case push.Dir.IsUnknown():
 		push.SourceHash = types.StringUnknown()
@@ -433,6 +433,19 @@ func (r *volumeResource) Update(ctx context.Context, req resource.UpdateRequest,
 	current := plan
 	current.Tags, current.ExpiresAt = state.Tags, state.ExpiresAt
 
+	// Removed tags go before any push: once state records a new version, Read
+	// drops tags not on it, so a failed delete after the push would be forgotten.
+	namespace, name := plan.Namespace.ValueString(), plan.Name.ValueString()
+	for _, tag := range volumeTagsMissing(stateTags, planTags) {
+		_, err := r.client.API().DeleteVolumesTags(ctx, namespace, name, tag,
+			managementapi.DeleteVolumeTagRequest{Hosting: apiHosting})
+		if err != nil && !modelIsNotFound(err) {
+			resp.Diagnostics.AddAttributeError(path.Root("tags"), "Unable to delete volume tag",
+				fmt.Sprintf("Deleting tag %q: %v", tag, err))
+			return
+		}
+	}
+
 	// The plan left version_ref unknown exactly when this pushes.
 	toSet := planTags
 	if plan.VersionRef.IsUnknown() {
@@ -448,7 +461,6 @@ func (r *volumeResource) Update(ctx context.Context, req resource.UpdateRequest,
 		toSet = volumeTagsMissing(planTags, stateTags)
 	}
 
-	namespace, name := plan.Namespace.ValueString(), plan.Name.ValueString()
 	for _, tag := range toSet {
 		_, err := r.client.API().PostVolumesTags(ctx, namespace, name, managementapi.SetVolumeTagRequest{
 			Tag:     tag,
@@ -458,15 +470,6 @@ func (r *volumeResource) Update(ctx context.Context, req resource.UpdateRequest,
 		if err != nil {
 			resp.Diagnostics.AddAttributeError(path.Root("tags"), "Unable to set volume tag",
 				fmt.Sprintf("Setting tag %q: %v", tag, err))
-			return
-		}
-	}
-	for _, tag := range volumeTagsMissing(stateTags, planTags) {
-		_, err := r.client.API().DeleteVolumesTags(ctx, namespace, name, tag,
-			managementapi.DeleteVolumeTagRequest{Hosting: apiHosting})
-		if err != nil && !modelIsNotFound(err) {
-			resp.Diagnostics.AddAttributeError(path.Root("tags"), "Unable to delete volume tag",
-				fmt.Sprintf("Deleting tag %q: %v", tag, err))
 			return
 		}
 	}

@@ -49,6 +49,11 @@ func volumeHasher() hash.Hash {
 // bits, a directory's permission bits, and a symlink's target. Symlinks are not
 // followed, matching the push.
 func volumeDirHash(dir string) (string, error) {
+	// WalkDir does not descend into a root that is itself a symlink.
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
 	info, err := os.Stat(dir)
 	if err != nil {
 		return "", err

@@ -83,9 +83,10 @@ func TestVolumeResourceModifyPlanDecidesPush(t *testing.T) {
 	tests := []struct {
 		name string
 		// edit changes the configuration from what produced the prior state.
-		edit       func(t *testing.T, config *volumeResourceModel)
-		wantPush   bool
-		wantHashIs string
+		edit            func(t *testing.T, config *volumeResourceModel)
+		wantPush        bool
+		wantHashIs      string
+		wantHashUnknown bool
 	}{
 		{name: "Unchanged", edit: func(*testing.T, *volumeResourceModel) {}, wantHashIs: hash},
 		{
@@ -115,6 +116,16 @@ func TestVolumeResourceModifyPlanDecidesPush(t *testing.T) {
 			},
 			wantPush:   true,
 			wantHashIs: "abc",
+		},
+		{
+			// Unknown until apply, so the directory is not read either, and the
+			// plan pushes.
+			name: "UnknownSourceHash",
+			edit: func(t *testing.T, config *volumeResourceModel) {
+				config.Push = testVolumePush(t, filepath.Join(dir, "missing"), types.StringUnknown(), nil)
+			},
+			wantPush:        true,
+			wantHashUnknown: true,
 		},
 		{
 			name: "TagAddedOnly",
@@ -167,7 +178,10 @@ func TestVolumeResourceModifyPlanDecidesPush(t *testing.T) {
 			if test.wantHashIs != "" && push.SourceHash.ValueString() != test.wantHashIs {
 				t.Errorf("got source_hash %q, want %q", push.SourceHash.ValueString(), test.wantHashIs)
 			}
-			if test.wantHashIs == "" && (push.SourceHash.IsUnknown() || push.SourceHash.ValueString() == hash) {
+			if test.wantHashUnknown != push.SourceHash.IsUnknown() {
+				t.Errorf("got source_hash %s, want unknown %v", push.SourceHash, test.wantHashUnknown)
+			}
+			if test.wantHashIs == "" && !test.wantHashUnknown && push.SourceHash.ValueString() == hash {
 				t.Errorf("got source_hash %s, want a new known hash", push.SourceHash)
 			}
 			if planned.Ref.ValueString() != "bdn:models/weights" {
@@ -255,6 +269,16 @@ func TestVolumeResourceUpdate(t *testing.T) {
 				"DELETE " + testVolumePath + "/tags/a": managementapi.DeleteVolumeTagResponse{},
 			})
 			dir := testVolumeDir(t, map[string]string{"weights.bin": "v1"})
+
+			// A removed tag is deleted before any push, so a failed delete is
+			// retried rather than forgotten once state records the new version.
+			recordPush := r.push
+			r.push = func(ctx context.Context, opts client.PushVolumeOptions) (*client.PushVolumeResult, error) {
+				if len(fake.requestsTo("DELETE", testVolumePath+"/tags/a")) == 0 {
+					t.Error("got push before deleting tag a, want the delete first")
+				}
+				return recordPush(ctx, opts)
+			}
 
 			state := testVolumeModel(t, dir, "a", "b")
 			state.Push = testVolumePush(t, dir, types.StringValue("hash-1"), nil)
@@ -453,6 +477,15 @@ func TestVolumeDirHash(t *testing.T) {
 	// The same contents at another path hash the same.
 	if got := hashOf(t, testVolumeDir(t, base)); got != want {
 		t.Errorf("got %s for identical contents elsewhere, want %s", got, want)
+	}
+
+	// A symlinked root hashes what it points at.
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(testVolumeDir(t, base), link); err != nil {
+		t.Fatal(err)
+	}
+	if got := hashOf(t, link); got != want {
+		t.Errorf("got %s through a symlinked root, want %s", got, want)
 	}
 
 	edits := map[string]func(t *testing.T, dir string){
