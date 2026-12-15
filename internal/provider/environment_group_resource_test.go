@@ -143,6 +143,41 @@ func TestEnvironmentGroupResourceUpdatePatchesConfiguredValues(t *testing.T) {
 	}
 }
 
+func TestEnvironmentGroupResourceUpdateKeepsPlannedTeamName(t *testing.T) {
+	ctx := t.Context()
+	r := newEnvironmentGroupResource()
+	groupSchema, objectType := environmentGroupTestSchema(t, r)
+
+	// The team was renamed earlier in the same apply, after the plan was made.
+	_, managementClient := newFakeAPI(t, map[string]any{
+		"PATCH /v1/teams/team-ml/environment_groups/staging": managementapi.EnvironmentGroup{
+			Name:     "staging",
+			TeamId:   "team-ml",
+			TeamName: "renamed-ml",
+		},
+	})
+	r.(*environmentGroupResource).client = managementClient
+
+	state := environmentGroupTestValue(objectType, "team-ml", "ml", true, []string{"user-alice"})
+	plan := environmentGroupTestValue(objectType, "team-ml", "ml", false, []string{})
+	resp := &fwresource.UpdateResponse{State: tfsdk.State{Schema: groupSchema, Raw: state}}
+	r.Update(ctx, fwresource.UpdateRequest{
+		Plan:  tfsdk.Plan{Schema: groupSchema, Raw: plan},
+		State: tfsdk.State{Schema: groupSchema, Raw: state},
+	}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("got diagnostics %v, want none", resp.Diagnostics)
+	}
+	var got environmentGroupResourceModel
+	if diags := resp.State.Get(ctx, &got); diags.HasError() {
+		t.Fatalf("reading resulting state: %v", diags)
+	}
+	if got.TeamName.ValueString() != "ml" {
+		t.Errorf("got team_name %q, want planned %q", got.TeamName.ValueString(), "ml")
+	}
+}
+
 func TestEnvironmentGroupResourceReadRefreshesTeamOnly(t *testing.T) {
 	ctx := t.Context()
 	r := newEnvironmentGroupResource()

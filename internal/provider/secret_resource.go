@@ -202,6 +202,7 @@ func (r *secretResource) Read(ctx context.Context, req resource.ReadRequest, res
 	for _, secret := range secrets.Secrets {
 		if secret.Name == name {
 			applySecretToModel(&state, teamID, &secret)
+			state.TeamName = types.StringValue(secret.TeamName)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 			return
 		}
@@ -282,7 +283,11 @@ func (r *secretResource) upsertSecret(ctx context.Context, teamID, name, value s
 func applySecretToModel(model *secretResourceModel, teamID string, secret *managementapi.Secret) {
 	model.ID = types.StringValue(secret.Id)
 	model.CreatedAt = types.StringValue(secret.CreatedAt.Format(time.RFC3339))
-	model.TeamName = types.StringValue(secret.TeamName)
+	// A known planned team name is kept, because the team may be renamed earlier in the same
+	// apply and state must match the plan. Read refreshes it afterward.
+	if model.TeamName.IsNull() || model.TeamName.IsUnknown() {
+		model.TeamName = types.StringValue(secret.TeamName)
+	}
 	if teamID == "" {
 		model.TeamID = types.StringNull()
 	} else {

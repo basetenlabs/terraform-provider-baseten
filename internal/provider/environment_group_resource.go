@@ -196,7 +196,7 @@ func (r *environmentGroupResource) Read(ctx context.Context, req resource.ReadRe
 		return
 	}
 
-	applyEnvironmentGroupToModel(&state, teamID, group)
+	state.TeamName = types.StringValue(group.TeamName)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -246,7 +246,11 @@ func (r *environmentGroupResource) patchEnvironmentGroup(
 }
 
 func applyEnvironmentGroupToModel(model *environmentGroupResourceModel, teamID string, group *managementapi.EnvironmentGroup) {
-	model.TeamName = types.StringValue(group.TeamName)
+	// A known planned team name is kept, because the team may be renamed earlier in the same
+	// apply and state must match the plan. Read refreshes it afterward.
+	if model.TeamName.IsNull() || model.TeamName.IsUnknown() {
+		model.TeamName = types.StringValue(group.TeamName)
+	}
 	if teamID == "" {
 		model.TeamID = types.StringNull()
 	} else {
