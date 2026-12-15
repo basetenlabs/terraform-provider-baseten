@@ -72,7 +72,8 @@ without showing as drift, and Terraform never moves it back. Read the current
 head with the `baseten_volume` data source.
 
 If the version this resource pushed is deleted or expires, the next apply pushes
-again, restoring that version first if the contents are unchanged.
+again. If the contents are unchanged and that version is still restorable, the
+push fails until you restore it with `baseten volume restore`.
 
 ## Destroying
 

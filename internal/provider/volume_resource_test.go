@@ -370,7 +370,7 @@ func TestVolumeResourceRead(t *testing.T) {
 		},
 		{
 			// Still restorable, so it stays, with the hash cleared so the plan
-			// pushes and the digest kept for that push to restore.
+			// pushes and surfaces the deletion.
 			name: "VersionTombstoned",
 			responses: map[string]any{
 				"GET " + testVolumePath: managementapi.Volume{ExpiresAt: &expiresAt},
@@ -436,54 +436,30 @@ func TestVolumeResourceRead(t *testing.T) {
 	}
 }
 
-func TestVolumeResourcePushRestoresDeletedVersion(t *testing.T) {
-	restorePath := testVolumePath + "/versions/@" + testVolumePriorDigest + "/restore"
-	tests := []struct {
-		name string
-		// restoreDigest is the digest state recorded, empty on a create.
-		restoreDigest string
-		wantRestores  int
-		wantPushes    int
-		wantErr       string
-	}{
-		{name: "RestoresAndRetries", restoreDigest: testVolumePriorDigest, wantRestores: 1, wantPushes: 2},
-		{name: "NothingToRestore", wantPushes: 1, wantErr: "baseten volume restore"},
+func TestVolumeResourcePushDeletedVersion(t *testing.T) {
+	// The refused version need not be the one state tracks, so the push only
+	// errors with restore instructions and restores nothing itself.
+	r, fake, _, pushes := testVolumeResource(t, map[string]any{})
+	recordPush := r.push
+	r.push = func(ctx context.Context, opts client.PushVolumeOptions) (*client.PushVolumeResult, error) {
+		_, _ = recordPush(ctx, opts)
+		return nil, &client.VolumeError{Reason: volumeReasonInvalidLifecycle, Message: "version is deleted"}
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			r, fake, _, pushes := testVolumeResource(t, map[string]any{
-				"POST " + restorePath: managementapi.RestoreVolumeVersionResponse{},
-			})
-			recordPush := r.push
-			r.push = func(ctx context.Context, opts client.PushVolumeOptions) (*client.PushVolumeResult, error) {
-				result, _ := recordPush(ctx, opts)
-				if len(fake.requestsTo("POST", restorePath)) == 0 {
-					return nil, &client.VolumeError{Reason: volumeReasonInvalidLifecycle, Message: "version is deleted"}
-				}
-				return result, nil
-			}
 
-			model := testVolumeModel(t, t.TempDir())
-			model.Push = testVolumePush(t, t.TempDir(), types.StringValue("hash-1"), nil)
-			diags := r.pushVolume(t.Context(), &model, test.restoreDigest)
+	model := testVolumeModel(t, t.TempDir())
+	model.Push = testVolumePush(t, t.TempDir(), types.StringValue("hash-1"), nil)
+	model.Digest = types.StringValue(testVolumePriorDigest)
+	diags := r.pushVolume(t.Context(), &model)
 
-			got := testDiagnosticsText(diags)
-			if test.wantErr == "" && diags.HasError() {
-				t.Fatalf("got diagnostics %s, want none", got)
-			}
-			if test.wantErr != "" && !strings.Contains(got, test.wantErr) {
-				t.Fatalf("got diagnostics %q, want one containing %q", got, test.wantErr)
-			}
-			if restores := fake.requestsTo("POST", restorePath); len(restores) != test.wantRestores {
-				t.Errorf("got %d restores, want %d", len(restores), test.wantRestores)
-			}
-			if len(*pushes) != test.wantPushes {
-				t.Errorf("got %d pushes, want %d", len(*pushes), test.wantPushes)
-			}
-			if test.wantErr == "" && model.Digest.ValueString() != testVolumePushedDigest {
-				t.Errorf("got digest %q, want %q", model.Digest.ValueString(), testVolumePushedDigest)
-			}
-		})
+	if got := testDiagnosticsText(diags); !strings.Contains(got, "baseten volume restore") {
+		t.Fatalf("got diagnostics %q, want one containing %q", got, "baseten volume restore")
+	}
+	if len(*pushes) != 1 {
+		t.Errorf("got %d pushes, want 1", len(*pushes))
+	}
+	restorePath := testVolumePath + "/versions/@" + testVolumePriorDigest + "/restore"
+	if restores := fake.requestsTo("POST", restorePath); len(restores) != 0 {
+		t.Errorf("got %d restores, want none", len(restores))
 	}
 }
 
