@@ -619,12 +619,19 @@ func TestModelPushWaitFailOnQuotaWaitsWithoutQuotaLine(t *testing.T) {
 	if got := query.Get("limit"); got != "1" {
 		t.Errorf("got limit %q, want 1", got)
 	}
-	start, err := strconv.ParseInt(query.Get("start_epoch_millis"), 10, 64)
-	if err != nil {
-		t.Fatalf("parsing start_epoch_millis %q: %v", query.Get("start_epoch_millis"), err)
-	}
-	if want := pushedAt.Add(-modelPushQuotaLogSkew).UnixMilli(); start != want {
-		t.Errorf("got start_epoch_millis %d, want %d, from just before the push", start, want)
+	want := pushedAt.Add(-modelPushQuotaLogSkew).UnixMilli()
+	if int64(int(want)) != want {
+		if got := query.Get("start_epoch_millis"); got != "" {
+			t.Errorf("got start_epoch_millis %q, want it omitted when it cannot fit in int", got)
+		}
+	} else {
+		start, err := strconv.ParseInt(query.Get("start_epoch_millis"), 10, 64)
+		if err != nil {
+			t.Fatalf("parsing start_epoch_millis %q: %v", query.Get("start_epoch_millis"), err)
+		}
+		if start != want {
+			t.Errorf("got start_epoch_millis %d, want %d, from just before the push", start, want)
+		}
 	}
 }
 
