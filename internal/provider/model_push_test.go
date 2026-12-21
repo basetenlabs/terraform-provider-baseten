@@ -1,10 +1,13 @@
 package provider
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/basetenlabs/baseten-go/client"
 	"github.com/basetenlabs/baseten-go/client/managementapi"
@@ -122,6 +125,27 @@ func TestModelPushDeletionProtectionWithoutPushWarns(t *testing.T) {
 	}
 	if got := testDiagnosticsText(resp.Diagnostics.Warnings()); !strings.Contains(got, "does nothing without push") {
 		t.Errorf("got warnings %q, want one saying the flag does nothing", got)
+	}
+}
+
+func TestModelPushFailOnQuotaWithoutWaitWarns(t *testing.T) {
+	r, _, modelSchema := testModelResource(t, nil)
+	config := tfsdk.Config{Schema: modelSchema, Raw: testModelValue(t, modelSchema, modelResourceModel{
+		Name: types.StringValue("whisper"),
+		Pushes: testModelPushes(t, modelPushModel{
+			ConfigDir:   types.StringValue("./whisper"),
+			FailOnQuota: types.BoolValue(true),
+		}),
+	})}
+
+	resp := &fwresource.ValidateConfigResponse{}
+	r.ValidateConfig(t.Context(), fwresource.ValidateConfigRequest{Config: config}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("got errors %v, want warnings only", resp.Diagnostics)
+	}
+	if got := testDiagnosticsText(resp.Diagnostics.Warnings()); !strings.Contains(got, "does nothing without wait") {
+		t.Errorf("got warnings %q, want one saying fail_on_quota does nothing", got)
 	}
 }
 
@@ -491,6 +515,140 @@ func TestModelPushDeploying(t *testing.T) {
 		if modelPushDeploying(status) {
 			t.Errorf("got still deploying for %s, want settled", status)
 		}
+	}
+}
+
+const (
+	testWaitDeploymentPath = "/v1/models/model-1/deployments/deployment-1"
+	testWaitLogsPath       = testWaitDeploymentPath + "/logs"
+	testQuotaLine          = "[QUOTA] Not enough GPU quota to schedule a replica: H100 limit reached"
+)
+
+// testModelPushWait sets up a deployment that reads as deploying for the first
+// deployingReads reads and active after, and logs that answer each read with
+// the next of logPolls, repeating the last. It returns the fake API and a
+// client, with polling shortened so the wait does not sleep.
+func testModelPushWait(
+	t *testing.T,
+	deployingReads int,
+	logPolls ...[]managementapi.Log,
+) (*fakeAPI, *client.ManagementClient) {
+	t.Helper()
+
+	previous := modelPushPollInterval
+	modelPushPollInterval = time.Millisecond
+	t.Cleanup(func() { modelPushPollInterval = previous })
+
+	reads, logReads := 0, 0
+	return newFakeAPI(t, map[string]any{
+		"GET " + testWaitDeploymentPath: func() any {
+			reads++
+			status := managementapi.DeploymentStatus_ACTIVE
+			if reads <= deployingReads {
+				status = managementapi.DeploymentStatus_DEPLOYING
+			}
+			return managementapi.Deployment{
+				Id: "deployment-1", ModelId: "model-1", Status: status, CreatedAt: testTimestamp(t),
+			}
+		},
+		"GET " + testWaitLogsPath: func() any {
+			logs := logPolls[min(logReads, len(logPolls)-1)]
+			logReads++
+			return managementapi.GetLogsResponse{Logs: logs}
+		},
+	})
+}
+
+func testLog(message string) managementapi.Log {
+	return managementapi.Log{Message: message, Timestamp: "1766300000000000000"}
+}
+
+func TestModelPushWaitFailOnQuotaFailsFast(t *testing.T) {
+	// Deploying for longer than the test runs, as a deployment waiting on GPUs
+	// does, so only the quota line can end the wait.
+	fake, managementClient := testModelPushWait(t, 1_000_000,
+		nil,
+		[]managementapi.Log{testLog(testQuotaLine)},
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	deployment, diags := modelPushWaitForDeployment(ctx, managementClient, "model-1", "deployment-1", true, time.Now())
+
+	if !diags.HasError() {
+		t.Fatal("got no error for a deployment out of GPU quota, want one")
+	}
+	got := testDiagnosticsText(diags.Errors())
+	for _, want := range []string{"out of GPU quota", testQuotaLine, "deployment-1", "still exists at Baseten"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("got errors %q, want them to contain %q", got, want)
+		}
+	}
+	if deployment == nil || deployment.Id != "deployment-1" {
+		t.Errorf("got deployment %v, want the one still deploying, so its id is recorded", deployment)
+	}
+	if reads := len(fake.requestsTo("GET", testWaitDeploymentPath)); reads != 2 {
+		t.Errorf("got %d deployment reads, want 2: the wait has to stop on the poll that sees the line", reads)
+	}
+}
+
+func TestModelPushWaitFailOnQuotaWaitsWithoutQuotaLine(t *testing.T) {
+	// A line without the marker stands in for a server that ignored the filter,
+	// which must not be read as a quota failure.
+	fake, managementClient := testModelPushWait(t, 3, []managementapi.Log{testLog("Acquiring resources")})
+	pushedAt := time.Now()
+
+	deployment, diags := modelPushWaitForDeployment(
+		t.Context(), managementClient, "model-1", "deployment-1", true, pushedAt)
+
+	if diags.HasError() {
+		t.Fatalf("got errors %v, want none", diags)
+	}
+	if deployment == nil || deployment.Status != managementapi.DeploymentStatus_ACTIVE {
+		t.Fatalf("got deployment %v, want it active", deployment)
+	}
+
+	logReads := fake.requestsTo("GET", testWaitLogsPath)
+	if len(logReads) != 3 {
+		t.Fatalf("got %d log reads, want one per poll that found the deployment still deploying", len(logReads))
+	}
+	query := logReads[0].Query
+	if got := query["includes"]; len(got) != 1 || got[0] != modelPushQuotaMarker {
+		t.Errorf("got includes %v, want only %q so a poll returns at most the quota line", got, modelPushQuotaMarker)
+	}
+	if got := query.Get("limit"); got != "1" {
+		t.Errorf("got limit %q, want 1", got)
+	}
+	want := pushedAt.Add(-modelPushQuotaLogSkew).UnixMilli()
+	if int64(int(want)) != want {
+		if got := query.Get("start_epoch_millis"); got != "" {
+			t.Errorf("got start_epoch_millis %q, want it omitted when it cannot fit in int", got)
+		}
+	} else {
+		start, err := strconv.ParseInt(query.Get("start_epoch_millis"), 10, 64)
+		if err != nil {
+			t.Fatalf("parsing start_epoch_millis %q: %v", query.Get("start_epoch_millis"), err)
+		}
+		if start != want {
+			t.Errorf("got start_epoch_millis %d, want %d, from just before the push", start, want)
+		}
+	}
+}
+
+func TestModelPushWaitWithoutFailOnQuotaSkipsLogs(t *testing.T) {
+	fake, managementClient := testModelPushWait(t, 2, []managementapi.Log{testLog(testQuotaLine)})
+
+	deployment, diags := modelPushWaitForDeployment(
+		t.Context(), managementClient, "model-1", "deployment-1", false, time.Now())
+
+	if diags.HasError() {
+		t.Fatalf("got errors %v, want none", diags)
+	}
+	if deployment == nil || deployment.Status != managementapi.DeploymentStatus_ACTIVE {
+		t.Fatalf("got deployment %v, want it active", deployment)
+	}
+	if logReads := len(fake.requestsTo("GET", testWaitLogsPath)); logReads != 0 {
+		t.Errorf("got %d log reads, want none with fail_on_quota off", logReads)
 	}
 }
 

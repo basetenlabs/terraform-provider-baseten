@@ -272,6 +272,12 @@ build that fails later surfaces as drift on a later plan instead of as an apply
 error. A `timeouts` expiry stops the wait, not the deploy. Baseten keeps going
 and the next plan reads the result.
 
+A deployment that is waiting for GPUs the account has no quota for stays
+deploying, so by default the wait runs until it settles some other way or
+`timeouts` ends it. Set `fail_on_quota = true` next to `wait` to fail the apply
+as soon as Baseten logs that the account is out of quota instead. The
+deployment is not cancelled.
+
 `wait` covers the deployment, not the promotion that follows it, which can take
 much longer with a rolling deploy. Environment settings sent with the push land
 when that promotion completes, so they can still show as changes after a
@@ -460,6 +466,9 @@ A push to `production`, which every model has, or with this unset, always has so
 When the environment is configured in `environments`, its settings go with the push and land when the promotion completes. Each setting there says how.
 
 This identifies the entry: entries are matched to what Terraform recorded by environment, so reordering `pushes` changes nothing. Changing it is the same as removing this entry and adding a new one. The deployment already running in the old environment is left alone, and the new entry pushes if nothing is deployed in its environment yet.
+- `fail_on_quota` (Boolean) Whether `wait` fails as soon as Baseten reports that the account has no GPU quota left for the deployment, rather than waiting for it to become active. Defaults to false. Only takes effect with `wait = true`. While waiting, the provider reads the deployment's logs for a line tagged `[QUOTA]` and fails the apply quoting it. The deployment is not cancelled and still exists at Baseten; only the wait stops, so the apply ends without running out the resource-level `timeouts`.
+
+Changing this does not push. It applies to the next push.
 - `labels` (Map of String) Labels for the deployment a push creates.
 
 Changing this does not push, and does not relabel the deployment already running. It applies to the next push.
