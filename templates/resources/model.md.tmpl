@@ -162,6 +162,12 @@ build that fails later surfaces as drift on a later plan instead of as an apply
 error. A `timeouts` expiry stops the wait, not the deploy. Baseten keeps going
 and the next plan reads the result.
 
+A deployment that is waiting for GPUs the account has no quota for stays
+deploying, so by default the wait runs until it settles some other way or
+`timeouts` ends it. Set `fail_on_quota = true` next to `wait` to fail the apply
+as soon as Baseten logs that the account is out of quota instead. The
+deployment is not cancelled.
+
 `wait` covers the deployment, not the promotion that follows it, which can take
 much longer with a rolling deploy. Environment settings sent with the push land
 when that promotion completes, so they can still show as changes after a

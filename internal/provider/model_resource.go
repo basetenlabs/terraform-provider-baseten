@@ -348,6 +348,14 @@ func (r *modelResource) ValidateConfig(ctx context.Context, req resource.Validat
 				"Set config_dir or config so the provider knows what to deploy.",
 			)
 		}
+		if push.FailOnQuota.ValueBool() && !push.Wait.IsUnknown() && !push.Wait.ValueBool() {
+			resp.Diagnostics.AddAttributeWarning(
+				modelPushesPath(index).AtName("fail_on_quota"),
+				"fail_on_quota does nothing without wait",
+				"fail_on_quota ends the wait for a deployment early, and this push does not wait. Set wait = true "+
+					"for it to take effect.",
+			)
+		}
 	}
 	modelValidatePushes(pushes, &resp.Diagnostics)
 }
@@ -1217,7 +1225,7 @@ func (r *modelResource) pushModel(
 		}
 	}
 
-	result, pushDiags := source.Push(ctx, r.client, modelID, teamID, push.Wait.ValueBool())
+	result, pushDiags := source.Push(ctx, r.client, modelID, teamID, push.Wait.ValueBool(), push.FailOnQuota.ValueBool())
 	diags.Append(pushDiags...)
 	return result, diags
 }

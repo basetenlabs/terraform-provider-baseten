@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -28,14 +29,25 @@ const (
 	// when the config does not say otherwise, matching Baseten's default.
 	modelPushDefaultBundledPkgDir = "packages"
 
-	// modelPushPollInterval paces the wait for a deployment to settle. The
-	// resource-level timeouts block bounds the whole wait.
-	modelPushPollInterval = 5 * time.Second
-
 	// modelPushWarmupTimeout is how long a just-created deployment is allowed to
 	// read as missing before that is treated as a real error.
 	modelPushWarmupTimeout = 30 * time.Second
+
+	// modelPushQuotaMarker is how Baseten tags the deployment log line saying
+	// the account has no GPU quota left for it.
+	modelPushQuotaMarker = "[QUOTA]"
+
+	// modelPushQuotaLogSkew widens the log query back from when the push
+	// started, so a local clock running ahead of Baseten's cannot hide a line.
+	// The deployment is new, so an earlier start only covers time it has no
+	// logs for.
+	modelPushQuotaLogSkew = 5 * time.Minute
 )
+
+// modelPushPollInterval paces the wait for a deployment to settle. The
+// resource-level timeouts block bounds the whole wait. A variable so tests can
+// poll without sleeping.
+var modelPushPollInterval = 5 * time.Second
 
 // modelPushModel describes one entry of pushes and its arguments rather than
 // desired state, which is what lets the rule for when it runs fit in a sentence:
@@ -58,6 +70,7 @@ type modelPushModel struct {
 	DeploymentName          types.String `tfsdk:"deployment_name"`
 	Labels                  types.Map    `tfsdk:"labels"`
 	Wait                    types.Bool   `tfsdk:"wait"`
+	FailOnQuota             types.Bool   `tfsdk:"fail_on_quota"`
 	DeployTimeoutMinutes    types.Int64  `tfsdk:"deploy_timeout_minutes"`
 	PreserveEnvInstanceType types.Bool   `tfsdk:"preserve_env_instance_type"`
 	PromotionOverride       types.Object `tfsdk:"promotion_settings_override"`
@@ -135,6 +148,16 @@ func modelPushSchemaAttributes() map[string]schema.Attribute {
 				"is created, so a later build failure surfaces as drift rather than an apply error. Pushes run " +
 				"one at a time in the order written, so a push that waits holds up the ones after it. The " +
 				"resource-level `timeouts` block bounds the whole apply, every push and wait included.\n\n" +
+				"Changing this does not push. It applies to the next push.",
+			Optional: true,
+		},
+		"fail_on_quota": schema.BoolAttribute{
+			MarkdownDescription: "Whether `wait` fails as soon as Baseten reports that the account has no GPU " +
+				"quota left for the deployment, rather than waiting for it to become active. Defaults to false. " +
+				"Only takes effect with `wait = true`. While waiting, the provider reads the deployment's logs " +
+				"for a line tagged `[QUOTA]` and fails the apply quoting it. The deployment is not cancelled and " +
+				"still exists at Baseten; only the wait stops, so the apply ends without running out the " +
+				"resource-level `timeouts`.\n\n" +
 				"Changing this does not push. It applies to the next push.",
 			Optional: true,
 		},
@@ -438,12 +461,13 @@ func (s *modelPushSource) Hashes(ctx context.Context) (modelPushHashes, error) {
 }
 
 // Push deploys the source, creating the model when modelID is empty, and waits
-// for the deployment to settle when asked.
+// for the deployment to settle when asked. failOnQuota ends that wait early
+// when Baseten logs that the account is out of GPU quota.
 func (s *modelPushSource) Push(
 	ctx context.Context,
 	managementClient *client.ManagementClient,
 	modelID, teamID string,
-	wait bool,
+	wait, failOnQuota bool,
 ) (*client.PushModelResult, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
@@ -454,6 +478,7 @@ func (s *modelPushSource) Push(
 	}
 	options.ModelUploader = modelPushUpload
 
+	pushedAt := time.Now()
 	result, err := managementClient.PushModel(ctx, options)
 	if err != nil {
 		diags.AddError("Unable to push the Baseten model", err.Error())
@@ -463,7 +488,8 @@ func (s *modelPushSource) Push(
 		return result, diags
 	}
 
-	deployment, waitDiags := modelPushWaitForDeployment(ctx, managementClient, result.Model.Id, result.Deployment.Id)
+	deployment, waitDiags := modelPushWaitForDeployment(
+		ctx, managementClient, result.Model.Id, result.Deployment.Id, failOnQuota, pushedAt)
 	diags.Append(waitDiags...)
 	if deployment != nil {
 		result.Deployment = deployment
@@ -513,11 +539,15 @@ func modelPushDeploying(status managementapi.DeploymentStatus) bool {
 
 // modelPushWaitForDeployment polls until the deployment settles, failing on
 // anything but ACTIVE. The caller's context carries the resource timeout, whose
-// expiry ends the wait without cancelling the deployment.
+// expiry ends the wait without cancelling the deployment. With failOnQuota, it
+// also fails while the deployment is still deploying once its logs since
+// pushedAt carry a quota line.
 func modelPushWaitForDeployment(
 	ctx context.Context,
 	managementClient *client.ManagementClient,
 	modelID, deploymentID string,
+	failOnQuota bool,
+	pushedAt time.Time,
 ) (*managementapi.Deployment, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
@@ -545,6 +575,28 @@ func modelPushWaitForDeployment(
 				}
 				return deployment, diags
 			}
+			if failOnQuota {
+				line, err := modelPushQuotaLine(ctx, managementClient, modelID, deploymentID, pushedAt)
+				if err != nil {
+					diags.AddError(
+						"Unable to read the pushed deployment's logs",
+						fmt.Sprintf("fail_on_quota reads deployment %s's logs to tell whether it is blocked on "+
+							"GPU quota: %v", deploymentID, err),
+					)
+					return deployment, diags
+				}
+				if line != "" {
+					diags.AddError(
+						"The pushed deployment is out of GPU quota",
+						fmt.Sprintf("Baseten reported that the account has no GPU quota left for deployment %s:\n\n"+
+							"  %s\n\n"+
+							"The deployment is not cancelled and still exists at Baseten; only the wait stopped, "+
+							"because fail_on_quota is set. Free up or raise the quota, or deactivate the "+
+							"deployment. The next plan reads the model as it now stands.", deploymentID, line),
+					)
+					return deployment, diags
+				}
+			}
 		// A deployment Baseten has only just created can read as missing for a
 		// few seconds. Retry that one case, and only until the first successful
 		// read, so a genuine 404 later still fails.
@@ -566,6 +618,45 @@ func modelPushWaitForDeployment(
 		case <-ticker.C:
 		}
 	}
+}
+
+// modelPushQuotaLine returns the first log line since pushedAt in which Baseten
+// reports the deployment out of GPU quota, or empty when there is none.
+func modelPushQuotaLine(
+	ctx context.Context,
+	managementClient *client.ManagementClient,
+	modelID, deploymentID string,
+	pushedAt time.Time,
+) (string, error) {
+	// Filtering for the marker server-side means a poll returns at most one
+	// line however much the deployment logs, so rereading the whole window each
+	// time costs little and cannot miss a line that was ingested late.
+	direction := managementapi.SortOrder_asc
+	limit := 1
+	includes := []string{modelPushQuotaMarker}
+	params := managementapi.GetV1ModelsModelIdDeploymentsDeploymentIdLogsParams{
+		Direction: &direction,
+		Limit:     &limit,
+		Includes:  &includes,
+	}
+	// The API types the start as int, which cannot hold epoch milliseconds on a
+	// 32-bit build. Leaving it out falls back to the API's default window of
+	// the last 30 minutes, which still covers a wait that is polling.
+	if millis := pushedAt.Add(-modelPushQuotaLogSkew).UnixMilli(); int64(int(millis)) == millis {
+		start := int(millis)
+		params.StartEpochMillis = &start
+	}
+
+	logs, err := managementClient.API().GetModelsDeploymentsLogs(ctx, modelID, deploymentID, params)
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range logs.Logs {
+		if strings.Contains(entry.Message, modelPushQuotaMarker) {
+			return entry.Message, nil
+		}
+	}
+	return "", nil
 }
 
 // modelPushUpload streams the archive to the location Baseten issued credentials
